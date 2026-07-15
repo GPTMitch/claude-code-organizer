@@ -1,0 +1,19 @@
+# dependencies (regenerated with npm install — never commit)
+node_modules/
+
+# build output
+dist/
+build/
+.next/
+out/
+
+# secrets / local config
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+
+# logs & OS cruft
+*.log
+.DS_Store

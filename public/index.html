@@ -1,0 +1,1341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Claude Code Organizer</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #12151c;
+    --line: #232833;
+    --text: #e6e9ef;
+    --muted: #8b93a7;
+    --st-starting: #6b7280;
+    --st-working: #eab308;
+    --st-idle: #22c55e;
+    --st-attention: #ef4444;
+    --st-review: #22d3ee;
+    --st-error: #b91c1c;
+    --st-exited: #3a4150;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+
+  /* Top bar */
+  #topbar {
+    height: 52px; display: flex; align-items: center; gap: 12px;
+    padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel);
+    position: relative; z-index: 30;
+  }
+  #topbar .brand { font-weight: 700; letter-spacing: .3px; white-space: nowrap; }
+  #topbar .brand small { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  #topbar .spacer { flex: 1; }
+  button.btn {
+    background: #1d2330; color: var(--text); border: 1px solid var(--line);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+  }
+  button.btn:hover { background: #262d3d; }
+  button.btn.primary { background: #2563eb; border-color: #2563eb; }
+  button.btn.primary:hover { background: #1d4ed8; }
+  button.icon { padding: 8px 11px; }
+
+  /* Filter chips (also serve as the legend) */
+  .filters { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; background: #1a1f2b;
+    border: 1px solid var(--line); color: var(--text); padding: 5px 10px;
+    border-radius: 999px; cursor: pointer; font-size: 12px; font-weight: 600; user-select: none;
+  }
+  .chip:hover { background: #262d3d; }
+  .chip.active { background: #2b3346; border-color: #3b82f6; box-shadow: inset 0 0 0 1px #3b82f6; }
+  .chip .dot { width: 9px; height: 9px; border-radius: 50%; }
+  .chip .badge {
+    background: rgba(255,255,255,.12); border-radius: 999px; padding: 0 6px;
+    font-weight: 700; font-size: 11px; min-width: 18px; text-align: center;
+  }
+
+  /* Bottom usage bar — % of the rolling 5-hour limit used, per CLI account */
+  #usagebar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 30px; z-index: 30;
+    display: flex; align-items: center; gap: 20px;
+    padding: 0 16px; border-top: 1px solid var(--line); background: var(--panel);
+    font-size: 12px; box-sizing: border-box;
+  }
+  #usagebar .utitle { color: var(--muted); font-weight: 700; letter-spacing: .3px; white-space: nowrap; }
+  #usagebar .usep { width: 1px; align-self: stretch; margin: 6px 2px; background: var(--line); }
+  .ugauge { display: flex; align-items: center; gap: 8px; flex: 1; max-width: 300px; min-width: 150px; }
+  .ugauge .ulabel { font-weight: 700; white-space: nowrap; min-width: 46px; }
+  .ugauge .utrack {
+    position: relative; flex: 1; height: 8px; min-width: 60px;
+    border-radius: 999px; background: #1a1f2b; overflow: hidden;
+  }
+  .ugauge .ufill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; border-radius: 999px; transition: width .5s ease, background .4s; }
+  .ugauge .upct { font-variant-numeric: tabular-nums; font-weight: 700; min-width: 34px; text-align: right; }
+  .ugauge .ureset { color: var(--muted); white-space: nowrap; min-width: 84px; }
+  .ugauge.stale { opacity: .45; }
+
+  /* Wall grid */
+  #wall {
+    position: absolute; inset: 52px 0 30px 0; padding: 14px;
+    display: grid; gap: 14px; overflow: auto;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-auto-rows: 240px;
+    align-content: start;
+  }
+  #wall.empty::after {
+    content: "No sessions yet — click “+ New Session”, or “Restore last layout” to rebuild your wall.";
+    color: var(--muted); grid-column: 1 / -1; text-align: center; margin-top: 80px; font-size: 15px;
+  }
+
+  /* Tile */
+  .tile {
+    position: relative; border-radius: 12px; overflow: hidden; cursor: pointer;
+    background: #07090d; border: 3px solid var(--st-starting);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.4), 0 0 18px -6px var(--st-starting);
+    transition: box-shadow .25s, border-color .25s, outline-color .15s;
+  }
+  .tile.filtered-out { display: none; }
+  .tile.selected { outline: 3px solid #60a5fa; outline-offset: 2px; }
+  .tile .term-host { position: absolute; inset: 0; overflow: hidden; }
+  .tile .term-scale { position: absolute; top: 0; left: 0; transform-origin: top left; }
+
+  /* status colors */
+  .tile.status-starting  { border-color: var(--st-starting);  box-shadow: 0 0 18px -6px var(--st-starting); }
+  .tile.status-working   { border-color: var(--st-working);   box-shadow: 0 0 22px -4px var(--st-working);  animation: pulseWork 1.8s ease-in-out infinite; }
+  .tile.status-idle      { border-color: var(--st-idle);      box-shadow: 0 0 20px -5px var(--st-idle);     }
+  .tile.status-attention { border-color: var(--st-attention); box-shadow: 0 0 26px -2px var(--st-attention); animation: pulseAttn 1s ease-in-out infinite; }
+  .tile.status-review    { border-color: var(--st-review);    box-shadow: 0 0 22px -4px var(--st-review);   animation: pulseReview 2.4s ease-in-out infinite; }
+  .tile.status-error     { border-color: var(--st-error);     box-shadow: 0 0 24px -3px var(--st-error);    }
+  .tile.status-exited    { border-color: var(--st-exited);    box-shadow: none; opacity: .7; }
+  @keyframes pulseWork { 0%,100% { box-shadow: 0 0 16px -6px var(--st-working);} 50% { box-shadow: 0 0 30px -2px var(--st-working);} }
+  @keyframes pulseAttn { 0%,100% { box-shadow: 0 0 16px -4px var(--st-attention);} 50% { box-shadow: 0 0 38px 2px var(--st-attention);} }
+  @keyframes pulseReview { 0%,100% { box-shadow: 0 0 14px -6px var(--st-review);} 50% { box-shadow: 0 0 26px -3px var(--st-review);} }
+
+  /* Name overlay (big, only in grid view) */
+  .name-overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(7,9,13,.30) 0%, rgba(7,9,13,.66) 100%);
+    text-align: center; padding: 12px;
+  }
+  .name-overlay .nm {
+    font-size: clamp(20px, 3.6vw, 40px); font-weight: 800; letter-spacing: .5px;
+    text-shadow: 0 2px 18px rgba(0,0,0,.9), 0 0 2px rgba(0,0,0,.9);
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .name-overlay .st { margin-top: 8px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; }
+  .name-overlay .cwd { margin-top: 6px; font-size: 11px; color: var(--muted); max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name-overlay .cli {
+    margin-top: 10px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px;
+    color: #cbd5e1; background: rgba(10,12,18,.7); border: 1px solid var(--line);
+    border-radius: 999px; padding: 3px 10px;
+  }
+
+  /* CLI badge — top-left corner, so you can tell claude vs codex tiles apart */
+  .cli-badge {
+    position: absolute; top: 8px; left: 8px; z-index: 5;
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+    color: #cbd5e1; background: rgba(10,12,18,.85); border: 1px solid var(--line);
+    border-radius: 6px; padding: 2px 7px; pointer-events: none;
+  }
+
+  /* small per-tile controls (hover) */
+  .tile-controls {
+    position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; z-index: 5;
+    opacity: 0; transition: opacity .15s;
+  }
+  .tile:hover .tile-controls { opacity: 1; }
+  .tile.selected .tile-controls { opacity: 1; }
+  .tile-controls button {
+    background: rgba(10,12,18,.85); border: 1px solid var(--line); color: var(--text);
+    width: 26px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 13px; line-height: 1;
+  }
+  .tile-controls button:hover { background: #2a3140; }
+  .tile-controls button.on { background: #2563eb; border-color: #2563eb; }
+
+  /* Zoomed */
+  .tile.zoomed {
+    position: fixed; inset: 12px; z-index: 40; cursor: default;
+    grid-column: auto !important; animation: none; order: 0 !important;
+    border-width: 3px;
+  }
+  body.has-zoom #backdrop { opacity: 1; pointer-events: auto; }
+  #backdrop {
+    position: fixed; inset: 0; background: rgba(3,4,7,.78); z-index: 35;
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
+  .zoom-bar {
+    position: absolute; top: 0; left: 0; right: 0; height: 38px; z-index: 6;
+    display: none; align-items: center; gap: 12px; padding: 0 12px;
+    background: linear-gradient(180deg, rgba(7,9,13,.95), rgba(7,9,13,0));
+  }
+  .tile.zoomed .zoom-bar { display: flex; }
+  .tile.zoomed .name-overlay { display: none; }
+  .tile.zoomed .tile-controls { opacity: 1; }
+  .zoom-bar .zname { font-weight: 700; }
+  .zoom-bar .zst { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; padding: 2px 8px; border-radius: 999px; }
+
+  /* Batch command bar */
+  #cmdbar {
+    position: fixed; left: 50%; transform: translateX(-50%); bottom: 42px; z-index: 45;
+    display: none; gap: 8px; align-items: center; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px;
+    box-shadow: 0 14px 50px -12px rgba(0,0,0,.85); max-width: 96vw;
+  }
+  #cmdbar.open { display: flex; flex-direction: column; align-items: stretch; }
+  #cmdbar .cmd-controls { display: flex; gap: 8px; align-items: center; }
+  #cmdbar #cmdCount { font-weight: 700; color: #60a5fa; white-space: nowrap; }
+  #cmdbar input {
+    width: 380px; max-width: 46vw; background: #0b0e14; border: 1px solid var(--line);
+    border-radius: 8px; color: var(--text); padding: 8px 10px; font-size: 13px;
+  }
+
+  /* Modal */
+  #modal { position: fixed; inset: 0; background: rgba(3,4,7,.7); z-index: 50; display: none; align-items: center; justify-content: center; }
+  #modal.open { display: flex; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; width: 460px; max-width: 92vw; }
+  .card h2 { margin: 0 0 16px; font-size: 18px; }
+  .card label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 6px; }
+  .card input, .card select {
+    width: 100%; background: #0b0e14; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--text); padding: 10px 12px; font-size: 14px;
+  }
+  .card select { cursor: pointer; }
+  .card .cwd-row { display: flex; gap: 8px; align-items: stretch; }
+  .card .cwd-row input { flex: 1; }
+  .card .cwd-row .btn { white-space: nowrap; }
+  .card .cwd-row .btn[disabled] { opacity: .5; cursor: default; }
+  .card .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 20px; }
+  .card .hint { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+  #conn { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #conn.bad { color: var(--st-error); }
+
+  /* Slash-command reference drawer */
+  #cmdDrawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 380px; max-width: 92vw; z-index: 48;
+    background: var(--panel); border-left: 1px solid var(--line);
+    box-shadow: -16px 0 50px -20px rgba(0,0,0,.85);
+    transform: translateX(100%); transition: transform .22s ease;
+    display: flex; flex-direction: column;
+  }
+  #cmdDrawer.open { transform: translateX(0); }
+  #cmdDrawer .dh { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  #cmdDrawer .dh .title { font-weight: 700; }
+  #cmdDrawer .dh .meta { font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  #cmdDrawer .dh button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 4px; }
+  #cmdDrawer .dh button:hover { color: var(--text); }
+  #cmdSearch {
+    margin: 12px 16px 6px; background: #0b0e14; border: 1px solid var(--line);
+    border-radius: 8px; color: var(--text); padding: 9px 11px; font-size: 13px;
+  }
+  #cmdHint { font-size: 11px; color: var(--muted); padding: 0 16px 8px; }
+  #cmdList { flex: 1; overflow: auto; padding: 4px 8px 16px; }
+  #cmdList .grp { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px;
+    color: var(--muted); padding: 12px 8px 4px; position: sticky; top: 0; background: var(--panel); }
+  #cmdList .ci { padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+  #cmdList .ci:hover { background: #1d2330; }
+  #cmdList .ci .nm { font-family: Menlo, Monaco, monospace; font-size: 13px; font-weight: 600; color: #93c5fd; }
+  #cmdList .ci .nm .ah { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  #cmdList .ci .ds { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+  #cmdList .ci .arrow { float: right; color: var(--muted); opacity: 0; transition: opacity .12s; }
+  #cmdList .ci:hover .arrow { opacity: 1; }
+  #cmdList .none { color: var(--muted); padding: 24px 8px; text-align: center; font-size: 13px; }
+
+  /* Command profile / detail view (slides over the list inside the drawer) */
+  #cmdDetail { display: none; flex: 1; overflow: auto; flex-direction: column; }
+  #cmdDetail.open { display: flex; }
+  #cmdDetail .back { display: flex; align-items: center; gap: 6px; margin: 10px 16px 4px;
+    background: none; border: none; color: #93c5fd; cursor: pointer; font-size: 12px; padding: 0; }
+  #cmdDetail .back:hover { text-decoration: underline; }
+  #cmdDetail .dname { font-family: Menlo, Monaco, monospace; font-size: 16px; font-weight: 700;
+    color: #93c5fd; padding: 4px 16px 0; word-break: break-all; }
+  #cmdDetail .dusage { font-family: Menlo, Monaco, monospace; font-size: 12px; color: var(--muted); padding: 2px 16px 0; }
+  #cmdDetail .dsrc { display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: .6px;
+    color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; margin: 8px 16px 0; }
+  #cmdDetail .ddesc { font-size: 13px; color: var(--text); line-height: 1.5; padding: 10px 16px 4px; }
+  #cmdDetail .dactions { display: flex; gap: 8px; padding: 10px 16px; flex-wrap: wrap; }
+  #cmdDetail .dactions .btn { font-size: 12px; }
+  #cmdDetail .dbodywrap { flex: 1; }
+  #cmdDetail .dbodylabel { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px;
+    color: var(--muted); padding: 6px 16px 0; }
+  #cmdDetail pre.dbody { margin: 6px 16px 16px; padding: 12px; background: #0b0e14; border: 1px solid var(--line);
+    border-radius: 8px; font-family: Menlo, Monaco, monospace; font-size: 11.5px; line-height: 1.5;
+    color: #c8d0dc; white-space: pre-wrap; word-break: break-word; }
+  #cmdDetail .dempty { color: var(--muted); font-size: 12px; padding: 10px 16px; font-style: italic; }
+
+  /* Tools & Keys drawer */
+  #toolsDrawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 420px; max-width: 94vw; z-index: 48;
+    background: var(--panel); border-left: 1px solid var(--line);
+    box-shadow: -16px 0 50px -20px rgba(0,0,0,.85);
+    transform: translateX(100%); transition: transform .22s ease;
+    display: flex; flex-direction: column;
+  }
+  #toolsDrawer.open { transform: translateX(0); }
+  #toolsDrawer .dh { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  #toolsDrawer .dh .title { font-weight: 700; }
+  #toolsDrawer .dh .meta { font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  #toolsDrawer .dh button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 4px; }
+  #toolsDrawer .dh button:hover { color: var(--text); }
+  #toolsBody { flex: 1; overflow: auto; padding: 4px 14px 24px; }
+  .tk-sec { margin-top: 16px; }
+  .tk-head { display: flex; align-items: center; gap: 10px; }
+  .tk-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  .tk-head .btn { margin-left: auto; padding: 5px 11px; font-size: 12px; }
+  .tk-note { font-size: 11px; color: var(--muted); line-height: 1.45; margin: 6px 0 8px; }
+  .tk-note code { background: #0b0e14; border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font-size: 11px; }
+  .tk-form { display: flex; flex-direction: column; gap: 8px; background: #0b0e14; border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+  .tk-form input, .tk-form select {
+    width: 100%; background: #12151c; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--text); padding: 8px 10px; font-size: 13px;
+  }
+  .tk-form select { cursor: pointer; }
+  .tk-form-row { display: flex; gap: 8px; }
+  .tk-form-row .btn { font-size: 12px; }
+  .tk-err { color: var(--st-error); font-size: 12px; min-height: 0; }
+  .tk-err:empty { display: none; }
+  .tk-list { display: flex; flex-direction: column; gap: 8px; }
+  .tk-item {
+    display: flex; align-items: center; gap: 10px; background: #12151c; border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 11px;
+  }
+  .tk-item .tk-main { flex: 1; min-width: 0; }
+  .tk-item .tk-name { font-family: Menlo, Monaco, monospace; font-size: 13px; font-weight: 600; color: #93c5fd; word-break: break-all; }
+  .tk-status { font-family: -apple-system, sans-serif; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; white-space: nowrap; }
+  .tk-item .tk-sub { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+  .tk-item .tk-badge { display: inline-block; font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+    color: #cbd5e1; background: #1a1f2b; border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; margin-right: 6px; vertical-align: 1px; }
+  .tk-item .tk-reveal { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 13px; padding: 2px 4px; }
+  .tk-item .tk-reveal:hover { color: var(--text); }
+  .tk-item .tk-del { background: rgba(10,12,18,.6); border: 1px solid var(--line); color: var(--muted);
+    width: 28px; height: 28px; border-radius: 7px; cursor: pointer; font-size: 13px; flex: 0 0 auto; }
+  .tk-item .tk-del:hover { background: #3a1720; border-color: var(--st-error); color: #fca5a5; }
+  .tk-empty { color: var(--muted); font-size: 12px; padding: 10px 2px; font-style: italic; }
+  .tk-ro { margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .tk-ro .tk-ro-item { font-family: Menlo, Monaco, monospace; color: #7f8aa3; }
+</style>
+</head>
+<body>
+  <div id="topbar">
+    <div class="brand">📺 Organizer <small id="count">0 sessions</small></div>
+    <div class="filters" id="filters">
+      <button class="chip active" data-filter="all">All <span class="badge" data-c="all">0</span></button>
+      <button class="chip" data-filter="working"><i class="dot" style="background:var(--st-working)"></i>working <span class="badge" data-c="working">0</span></button>
+      <button class="chip" data-filter="attention"><i class="dot" style="background:var(--st-attention)"></i>needs you <span class="badge" data-c="attention">0</span></button>
+      <button class="chip" data-filter="review"><i class="dot" style="background:var(--st-review)"></i>review <span class="badge" data-c="review">0</span></button>
+      <button class="chip" data-filter="idle"><i class="dot" style="background:var(--st-idle)"></i>ready <span class="badge" data-c="idle">0</span></button>
+    </div>
+    <div class="spacer"></div>
+    <button class="btn icon" id="bell" title="Toggle sound + desktop alerts">🔔</button>
+    <button class="btn" id="cmdRefBtn" title="Browse available slash commands">/ Commands</button>
+    <button class="btn" id="toolsBtn" title="View & edit the tools (MCP servers) and keys Claude Code can use">🧰 Tools &amp; Keys</button>
+    <button class="btn" id="restoreBtn" title="Recreate the sessions from your last layout">↻ Restore</button>
+    <span id="conn">connecting…</span>
+    <button class="btn primary" id="newBtn">+ New Session</button>
+  </div>
+
+  <div id="wall" class="empty"></div>
+  <div id="backdrop"></div>
+
+  <div id="cmdbar">
+    <div class="cmd-controls">
+      <span id="cmdCount">0 selected</span>
+      <input id="cmdInput" placeholder="Message to send to selected sessions… (Enter to send)" />
+      <button class="btn primary" id="cmdSend">Send ⏎</button>
+      <button class="btn" id="cmdApprove" title="Send a bare Enter to approve prompts">Approve ⏎</button>
+      <button class="btn" id="cmdClose" title="Terminate selected sessions">✕ Close</button>
+      <button class="btn" id="cmdClear">Clear</button>
+    </div>
+  </div>
+
+  <div id="usagebar">
+    <span class="utitle">5-hour</span>
+    <div class="ugauge" id="ug5hClaude">
+      <span class="ulabel">Claude</span>
+      <span class="utrack"><span class="ufill"></span></span>
+      <span class="upct">—</span>
+      <span class="ureset"></span>
+    </div>
+    <div class="ugauge" id="ug5hCodex">
+      <span class="ulabel">Codex</span>
+      <span class="utrack"><span class="ufill"></span></span>
+      <span class="upct">—</span>
+      <span class="ureset"></span>
+    </div>
+    <span class="usep"></span>
+    <span class="utitle">Weekly</span>
+    <div class="ugauge" id="ug7dClaude">
+      <span class="ulabel">Claude</span>
+      <span class="utrack"><span class="ufill"></span></span>
+      <span class="upct">—</span>
+      <span class="ureset"></span>
+    </div>
+    <div class="ugauge" id="ug7dCodex">
+      <span class="ulabel">Codex</span>
+      <span class="utrack"><span class="ufill"></span></span>
+      <span class="upct">—</span>
+      <span class="ureset"></span>
+    </div>
+  </div>
+
+  <div id="cmdDrawer">
+    <div class="dh">
+      <span class="title">/ Commands</span>
+      <span class="meta" id="cmdMeta"></span>
+      <button id="cmdRefClose" title="Close">✕</button>
+    </div>
+    <input id="cmdSearch" placeholder="Filter commands…" />
+    <div id="cmdHint">Click a command to view what it does and how to use it.</div>
+    <div id="cmdList"></div>
+    <div id="cmdDetail">
+      <button class="back" id="cmdDetailBack">← All commands</button>
+      <div class="dname" id="cmdDetailName"></div>
+      <div class="dusage" id="cmdDetailUsage"></div>
+      <span class="dsrc" id="cmdDetailSrc"></span>
+      <div class="ddesc" id="cmdDetailDesc"></div>
+      <div class="dactions">
+        <button class="btn primary" id="cmdDetailInsert">Insert into session</button>
+        <button class="btn" id="cmdDetailCopy">Copy</button>
+      </div>
+      <div class="dbodywrap" id="cmdDetailBodyWrap"></div>
+    </div>
+  </div>
+
+  <!-- Tools & Keys drawer: the MCP servers + env keys Claude Code can use -->
+  <div id="toolsDrawer">
+    <div class="dh">
+      <span class="title">🧰 Tools &amp; Keys</span>
+      <span class="meta" id="toolsMeta"></span>
+      <button id="toolsClose" title="Close">✕</button>
+    </div>
+    <div id="toolsBody">
+      <div class="tk-sec">
+        <div class="tk-head">
+          <span class="tk-title">Tools · MCP servers</span>
+          <button class="btn" id="addMcpBtn" title="Connect a new MCP server">+ Add</button>
+        </div>
+        <div class="tk-note">Everything a Claude Code session can use, with live status. <b>account</b> = a claude.ai connector (Gmail, Drive, Supabase…) managed in your account — add/remove those at claude.ai. Servers with a 🗑 are configured on this Mac and editable here.</div>
+        <form id="addMcpForm" class="tk-form" style="display:none">
+          <input id="mcpName" placeholder="Name (e.g. my-server)" />
+          <select id="mcpTransport">
+            <option value="http">http</option>
+            <option value="sse">sse</option>
+            <option value="stdio">stdio (local command)</option>
+          </select>
+          <input id="mcpUrl" placeholder="https://…  (server URL)" />
+          <input id="mcpCommand" placeholder="Command (e.g. npx)" style="display:none" />
+          <input id="mcpArgs" placeholder="Args (space-separated, optional)" style="display:none" />
+          <div class="tk-form-row">
+            <button type="submit" class="btn primary">Add server</button>
+            <button type="button" class="btn" id="mcpCancel">Cancel</button>
+          </div>
+          <div class="tk-err" id="mcpErr"></div>
+        </form>
+        <div id="mcpList" class="tk-list"></div>
+      </div>
+
+      <div class="tk-sec">
+        <div class="tk-head">
+          <span class="tk-title">Keys · environment variables</span>
+          <button class="btn" id="addEnvBtn" title="Add an environment variable / key">+ Add</button>
+        </div>
+        <div class="tk-note">Key/value pairs handed to every session and its tools — e.g. an API key an MCP server reads. Stored in <code>~/.claude/settings.json</code>.</div>
+        <form id="addEnvForm" class="tk-form" style="display:none">
+          <input id="envKey" placeholder="NAME (e.g. BRAVE_API_KEY)" />
+          <input id="envValue" placeholder="value" />
+          <div class="tk-form-row">
+            <button type="submit" class="btn primary">Save key</button>
+            <button type="button" class="btn" id="envCancel">Cancel</button>
+          </div>
+          <div class="tk-err" id="envErr"></div>
+        </form>
+        <div id="envList" class="tk-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal">
+    <div class="card">
+      <h2>New session</h2>
+      <label>CLI</label>
+      <select id="mCli"></select>
+      <label>Name</label>
+      <input id="mName" placeholder="e.g. Realtor SaaS – billing" />
+      <label>Working directory</label>
+      <div class="cwd-row">
+        <input id="mCwd" placeholder="~/Claude/Projects/…  (defaults to home)" />
+        <button class="btn" id="mBrowse" type="button">Browse…</button>
+      </div>
+      <div class="hint">A real CLI process starts here. Leave blank for your home directory.</div>
+      <div class="row">
+        <button class="btn" id="mCancel">Cancel</button>
+        <button class="btn primary" id="mCreate">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script>
+  (function () {
+    const STATUS_LABEL = { starting: 'starting', working: 'working', idle: 'ready', attention: 'needs you', review: 'done · review', error: 'error', exited: 'exited' };
+    const STATUS_COLOR = { starting: '#6b7280', working: '#eab308', idle: '#22c55e', attention: '#ef4444', review: '#22d3ee', error: '#b91c1c', exited: '#3a4150' };
+    // Lighter backgrounds need dark text on the zoom pill.
+    const LIGHT_STATUS = new Set(['idle', 'working', 'review']);
+    // Attention-first ordering for the grid (lower = nearer the top-left).
+    const PRIORITY = { attention: 0, error: 1, review: 2, working: 3, starting: 4, idle: 5, exited: 6 };
+    // Which statuses each filter chip reveals.
+    const FILTERS = {
+      all: null,
+      attention: new Set(['attention', 'error']),
+      working: new Set(['working', 'starting']),
+      review: new Set(['review']),
+      idle: new Set(['idle']),
+    };
+
+    const wall = document.getElementById('wall');
+    const countEl = document.getElementById('count');
+    const connEl = document.getElementById('conn');
+    const backdrop = document.getElementById('backdrop');
+
+    const entries = new Map();
+    const selected = new Set();
+    let zoomedId = null;
+    let currentFilter = 'all';
+    let ws;
+    // CLIs this Mac can launch (key -> label), and the default — loaded from /clis.
+    let cliLabels = { claude: 'Claude Code' };
+    let defaultCli = 'claude';
+
+    // ---- WebSocket ----
+    function connect() {
+      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+      ws.onopen = () => { connEl.textContent = '● connected'; connEl.classList.remove('bad'); };
+      ws.onclose = () => { connEl.textContent = '○ reconnecting…'; connEl.classList.add('bad'); setTimeout(connect, 1200); };
+      ws.onmessage = (ev) => handle(JSON.parse(ev.data));
+    }
+    const sendWs = (o) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+    function handle(m) {
+      switch (m.t) {
+        case 'created': addTile(m.session, m.scrollback || ''); break;
+        case 'data': { const e = entries.get(m.id); if (e) e.term.write(m.data); break; }
+        case 'status': { // server status comes from Claude Code hooks (precise) — it wins over the heuristic
+          const e = entries.get(m.id);
+          if (e && m.status !== 'exited') e.hookControlled = true;
+          setTileStatus(m.id, m.status);
+          break;
+        }
+        case 'renamed': { const e = entries.get(m.id); if (e) { e.session.name = m.name; e.nameEl.textContent = m.name; e.zNameEl.textContent = m.name; } break; }
+        case 'exit': { const e = entries.get(m.id); if (e) e.exited = true; setTileStatus(m.id, 'exited'); break; }
+        case 'removed': removeTile(m.id); break;
+        case 'spawn_error': connEl.textContent = '● connected'; alert(m.message); break;
+        case 'ready': break;
+      }
+    }
+
+    // ---- Tiles ----
+    function addTile(session, scrollback) {
+      if (entries.get(session.id)) return;
+      wall.classList.remove('empty');
+
+      const tile = document.createElement('div');
+      tile.className = 'tile status-' + session.status;
+      tile.dataset.id = session.id;
+      tile.style.order = PRIORITY[session.status] ?? 9;
+      tile.innerHTML = `
+        <div class="term-host"><div class="term-scale"></div></div>
+        <div class="cli-badge"></div>
+        <div class="name-overlay">
+          <div class="nm"></div>
+          <div class="st"></div>
+          <div class="cwd"></div>
+          <div class="cli"></div>
+        </div>
+        <div class="zoom-bar">
+          <button class="btn" data-act="back">← Back (Esc Esc)</button>
+          <span class="zname"></span>
+          <span class="zst"></span>
+          <span style="flex:1"></span>
+          <span class="cwd" style="position:static"></span>
+        </div>
+        <div class="tile-controls">
+          <button data-act="select" title="Select (for batch send)">▣</button>
+          <button data-act="duplicate" title="Duplicate — new session, same folder">⧉</button>
+          <button data-act="rename" title="Rename">✎</button>
+          <button data-act="kill" title="Close session">✕</button>
+        </div>`;
+      wall.appendChild(tile);
+
+      const scaleEl = tile.querySelector('.term-scale');
+      const hostEl = tile.querySelector('.term-host');
+      const nameEl = tile.querySelector('.name-overlay .nm');
+      const stEl = tile.querySelector('.name-overlay .st');
+      const cwdEl = tile.querySelector('.name-overlay .cwd');
+      const zNameEl = tile.querySelector('.zoom-bar .zname');
+      const zStEl = tile.querySelector('.zoom-bar .zst');
+      const zCwdEl = tile.querySelector('.zoom-bar .cwd');
+
+      const term = new Terminal({
+        cols: session.cols || 110, rows: session.rows || 32,
+        fontSize: 13, fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+        cursorBlink: true, scrollback: 5000, disableStdin: true, allowProposedApi: true,
+        theme: { background: '#07090d' },
+      });
+      term.open(scaleEl);
+      if (scrollback) term.write(scrollback);
+
+      term.onData((d) => { if (zoomedId === session.id) sendWs({ t: 'input', id: session.id, data: d }); });
+
+      const entry = { session, tile, term, scaleEl, hostEl, natW: 0, natH: 0, nameEl, stEl, cwdEl, zNameEl, zStEl, zCwdEl, hookControlled: false, exited: false, statusSince: Date.now() };
+      entries.set(session.id, entry);
+
+      nameEl.textContent = zNameEl.textContent = session.name;
+      cwdEl.textContent = zCwdEl.textContent = prettyPath(session.cwd);
+      const cliLabel = cliLabels[session.cli] || session.cli || 'claude';
+      tile.querySelector('.cli-badge').textContent = cliLabel;
+      tile.querySelector('.name-overlay .cli').textContent = cliLabel;
+      applyStatusText(entry, session.status);
+
+      requestAnimationFrame(() => { measure(entry); relayout(entry); });
+
+      tile.addEventListener('click', (e) => {
+        const act = e.target.closest('[data-act]');
+        if (act) { e.stopPropagation(); onAction(session.id, act.dataset.act); return; }
+        if (e.altKey) { e.preventDefault(); toggleSelect(session.id); return; }
+        if (zoomedId !== session.id) zoom(session.id);
+      });
+
+      refreshChrome();
+    }
+
+    function measure(e) {
+      const el = e.term.element;
+      e.natW = el.offsetWidth || (e.session.cols * 8);
+      e.natH = el.offsetHeight || (e.session.rows * 17);
+    }
+
+    function relayout(e) {
+      if (!e.natW || !e.natH) measure(e);
+      const availW = e.hostEl.clientWidth;
+      const availH = e.hostEl.clientHeight;
+      const scale = Math.min(availW / e.natW, availH / e.natH);
+      const left = Math.max(0, (availW - e.natW * scale) / 2);
+      const top = Math.max(0, (availH - e.natH * scale) / 2);
+      e.scaleEl.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+    }
+    function relayoutAll() { entries.forEach(relayout); }
+
+    function applyTileClass(e) {
+      const id = e.session.id;
+      e.tile.className = 'tile status-' + e.session.status
+        + (zoomedId === id ? ' zoomed' : '')
+        + (selected.has(id) ? ' selected' : '')
+        + (matchesFilter(e.session.status) || zoomedId === id ? '' : ' filtered-out');
+    }
+
+    function setTileStatus(id, status) {
+      const e = entries.get(id); if (!e) return;
+      const prev = e.session.status;
+      if (prev !== status) e.statusSince = Date.now();
+      e.session.status = status;
+      e.tile.style.order = PRIORITY[status] ?? 9;
+      applyTileClass(e);
+      applyStatusText(e, status);
+      if (status === 'attention' && prev !== 'attention') notifyAttention(e.session);
+      refreshChrome();
+    }
+
+    function applyStatusText(e, status) {
+      e.stEl.style.color = STATUS_COLOR[status];
+      e.zStEl.style.background = STATUS_COLOR[status];
+      e.zStEl.style.color = LIGHT_STATUS.has(status) ? '#07090d' : '#fff';
+      renderStatusText(e);
+    }
+    function renderStatusText(e) {
+      const status = e.session.status;
+      const label = STATUS_LABEL[status] || status;
+      const ago = e.statusSince ? ' · ' + fmtAgo(Date.now() - e.statusSince) : '';
+      e.stEl.textContent = label + ago;
+      e.zStEl.textContent = label + ago;
+    }
+    function fmtAgo(ms) {
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return s + 's';
+      const m = Math.floor(s / 60);
+      if (m < 60) return m + 'm';
+      return Math.floor(m / 60) + 'h';
+    }
+    // Tick the "idle 3m / working 12s" labels once a second.
+    setInterval(() => entries.forEach(renderStatusText), 1000);
+
+    function onAction(id, act) {
+      const e = entries.get(id); if (!e) return;
+      if (act === 'back') unzoom();
+      else if (act === 'select') toggleSelect(id);
+      else if (act === 'duplicate') sendWs({ t: 'create', name: dupName(e.session.name), cwd: e.session.cwd, cli: e.session.cli });
+      else if (act === 'kill') { if (confirm('Close session "' + e.session.name + '"? The CLI process will be terminated.')) sendWs({ t: 'kill', id }); }
+      else if (act === 'rename') { const n = prompt('Rename session', e.session.name); if (n && n.trim()) sendWs({ t: 'rename', id, name: n.trim() }); }
+    }
+
+    function removeTile(id) {
+      const e = entries.get(id); if (!e) return;
+      if (zoomedId === id) unzoom();
+      if (selected.has(id)) { selected.delete(id); updateCmdBar(); }
+      e.term.dispose();
+      e.tile.remove();
+      entries.delete(id);
+      if (entries.size === 0) wall.classList.add('empty');
+      refreshChrome();
+    }
+
+    // ---- Selection / batch command bar ----
+    function toggleSelect(id) {
+      const e = entries.get(id); if (!e) return;
+      if (selected.has(id)) selected.delete(id); else selected.add(id);
+      applyTileClass(e);
+      updateCmdBar();
+    }
+    function clearSelection() {
+      const ids = [...selected];
+      selected.clear();
+      ids.forEach((id) => { const e = entries.get(id); if (e) applyTileClass(e); });
+      updateCmdBar();
+    }
+    function updateCmdBar() {
+      const bar = document.getElementById('cmdbar');
+      const n = selected.size;
+      document.getElementById('cmdCount').textContent = n + ' selected';
+      bar.classList.toggle('open', n > 0);
+    }
+    function batchSend() {
+      const inp = document.getElementById('cmdInput');
+      const text = inp.value;
+      if (!text || !selected.size) return;
+      if (selected.size > 1 && !confirm('Send this message to ' + selected.size + ' sessions?')) return;
+      selected.forEach((id) => sendWs({ t: 'input', id, data: text + '\r' }));
+      inp.value = '';
+    }
+    function batchApprove() {
+      if (!selected.size) return;
+      if (!confirm('Send Enter (approve) to ' + selected.size + ' session(s)?')) return;
+      selected.forEach((id) => sendWs({ t: 'input', id, data: '\r' }));
+    }
+    function batchClose() {
+      if (!selected.size) return;
+      if (!confirm('Close ' + selected.size + ' session(s)? Their CLI processes will be terminated.')) return;
+      [...selected].forEach((id) => sendWs({ t: 'kill', id }));
+    }
+    document.getElementById('cmdSend').onclick = batchSend;
+    document.getElementById('cmdApprove').onclick = batchApprove;
+    document.getElementById('cmdClose').onclick = batchClose;
+    document.getElementById('cmdClear').onclick = clearSelection;
+    document.getElementById('cmdInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); batchSend(); }
+      e.stopPropagation(); // don't let Alt-nav shortcuts hijack typing
+    });
+
+    // ---- Filters / chrome ----
+    function matchesFilter(status) {
+      const set = FILTERS[currentFilter];
+      return !set || set.has(status);
+    }
+    function refreshChrome() {
+      const counts = {};
+      entries.forEach((e) => { counts[e.session.status] = (counts[e.session.status] || 0) + 1; });
+      const c = (k) => counts[k] || 0;
+      const setBadge = (key, n) => { const el = document.querySelector('.badge[data-c="' + key + '"]'); if (el) el.textContent = n; };
+      setBadge('all', entries.size);
+      setBadge('working', c('working') + c('starting'));
+      setBadge('attention', c('attention') + c('error'));
+      setBadge('review', c('review'));
+      setBadge('idle', c('idle'));
+
+      // visibility per current filter
+      entries.forEach((e) => applyTileClass(e));
+
+      // browser tab badge — surface "needs you" first, else "review"
+      const need = c('attention') + c('error');
+      document.title = (need > 0 ? '(' + need + ') ⚠ ' : c('review') > 0 ? '(' + c('review') + ') ✓ ' : '') + 'Claude Code Organizer';
+      updateCount();
+    }
+    document.getElementById('filters').addEventListener('click', (e) => {
+      const chip = e.target.closest('.chip'); if (!chip) return;
+      currentFilter = chip.dataset.filter;
+      document.querySelectorAll('.chip').forEach((ch) => ch.classList.toggle('active', ch === chip));
+      refreshChrome();
+    });
+
+    // ---- Notifications ----
+    let alertsOn = localStorage.getItem('cco-alerts') !== '0';
+    let audioCtx;
+    const bell = document.getElementById('bell');
+    function renderBell() { bell.textContent = alertsOn ? '🔔' : '🔕'; bell.classList.toggle('primary', alertsOn); }
+    renderBell();
+    bell.onclick = () => {
+      alertsOn = !alertsOn;
+      localStorage.setItem('cco-alerts', alertsOn ? '1' : '0');
+      renderBell();
+      if (alertsOn) {
+        try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (_) {}
+        if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+        beep();
+      }
+    };
+    function beep() {
+      if (!alertsOn) return;
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine'; o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+        const t = audioCtx.currentTime;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+        o.start(t); o.stop(t + 0.32);
+      } catch (_) {}
+    }
+    function desktopNotify(title, body) {
+      if (!alertsOn || !('Notification' in window) || Notification.permission !== 'granted') return;
+      try { const n = new Notification(title, { body, tag: 'cco-attn' }); n.onclick = () => window.focus(); setTimeout(() => n.close(), 8000); } catch (_) {}
+    }
+    function notifyAttention(session) { beep(); desktopNotify('🔴 ' + session.name + ' needs you', prettyPath(session.cwd)); }
+
+    // ---- Restore last layout ----
+    document.getElementById('restoreBtn').onclick = async () => {
+      try {
+        const r = await fetch('/layout');
+        const d = await r.json();
+        const list = (d.sessions || []).filter((s) => s && (s.name || s.cwd));
+        if (!list.length) { alert('No saved layout found yet — create a few sessions first.'); return; }
+        if (!confirm('Recreate ' + list.length + ' session(s) from your last layout?')) return;
+        list.forEach((s) => sendWs({ t: 'create', name: s.name, cwd: s.cwd, cli: s.cli }));
+      } catch (_) { alert('Could not load the saved layout.'); }
+    };
+
+    // ---- Zoom ----
+    function zoom(id) {
+      if (zoomedId) unzoom();
+      const e = entries.get(id); if (!e) return;
+      zoomedId = id;
+      document.body.classList.add('has-zoom');
+      e.tile.classList.add('zoomed');
+      e.tile.classList.remove('filtered-out');
+      e.term.options.disableStdin = false;
+      requestAnimationFrame(() => { relayout(e); e.term.focus(); });
+    }
+    function unzoom() {
+      if (!zoomedId) return;
+      const id = zoomedId;
+      zoomedId = null; // clear FIRST so applyTileClass recomputes without the 'zoomed' class
+      const e = entries.get(id);
+      document.body.classList.remove('has-zoom');
+      if (e) {
+        e.term.options.disableStdin = true;
+        applyTileClass(e);
+        requestAnimationFrame(() => relayout(e));
+      }
+    }
+
+    backdrop.addEventListener('click', unzoom);
+
+    // ---- Keyboard nav ----
+    // Visible tiles in their on-screen (priority) order.
+    function visibleOrderedTiles() {
+      return [...wall.querySelectorAll('.tile')]
+        .filter((t) => !t.classList.contains('filtered-out'))
+        .sort((a, b) => (parseInt(a.style.order || 9, 10) - parseInt(b.style.order || 9, 10)))
+        .map((t) => t.dataset.id);
+    }
+    function zoomNth(i) { const ids = visibleOrderedTiles(); if (ids[i]) zoom(ids[i]); }
+    function jumpNextAttention() {
+      const order = ['attention', 'error', 'review'];
+      const ids = [...entries.entries()].filter(([, e]) => order.includes(e.session.status)).map(([id]) => id);
+      if (!ids.length) return;
+      const idx = ids.indexOf(zoomedId);
+      zoom(ids[(idx + 1) % ids.length]);
+    }
+
+    // Double-tap Esc to exit zoom (single Esc is left for claude's interrupt).
+    let lastEsc = 0;
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && zoomedId) {
+        const now = performance.now();
+        if (now - lastEsc < 500) { lastEsc = 0; unzoom(); } else { lastEsc = now; }
+        return;
+      }
+      // Alt-based wall navigation. Alt+digit can't reach claude (we preventDefault),
+      // which is a fair trade for instant tile switching.
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+        if (ev.key >= '1' && ev.key <= '9') { ev.preventDefault(); zoomNth(parseInt(ev.key, 10) - 1); }
+        else if (ev.key === '0') { ev.preventDefault(); unzoom(); }
+        else if (ev.key.toLowerCase() === 'a') { ev.preventDefault(); jumpNextAttention(); }
+      }
+    }, true);
+    window.addEventListener('resize', () => { clearTimeout(window.__rl); window.__rl = setTimeout(relayoutAll, 120); });
+
+    // ---- Status heuristic (fallback for any tile without hooks) ----
+    function readScreen(term, rows) {
+      const buf = term.buffer.active;
+      const start = Math.max(0, buf.length - (rows || 30));
+      let out = '';
+      for (let i = start; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        if (line) out += line.translateToString(true) + '\n';
+      }
+      return out;
+    }
+    const compact = (s) => s.replace(/[^a-z0-9.()/]/gi, '').toLowerCase();
+    function computeStatus(screen) {
+      if (/esc to interrupt/i.test(screen)) return 'working';
+      if (/\(\d+\s*s\b[^)]*tokens/i.test(screen)) return 'working';
+      const c = compact(screen);
+      if (/doyouwantto(proceed|makethisedit|create|run|delete|allow)|trustthisfolder|entertoconfirm|esctocancel|wouldyoulike|pressentertocontinue|\(y\/n\)/.test(c)) return 'attention';
+      return 'idle';
+    }
+    setInterval(() => {
+      entries.forEach((e, id) => {
+        if (e.exited || e.hookControlled) return;
+        const s = computeStatus(readScreen(e.term));
+        if (s !== e.session.status) setTileStatus(id, s);
+      });
+    }, 500);
+
+    function updateCount() { countEl.textContent = entries.size + (entries.size === 1 ? ' session' : ' sessions'); }
+    function prettyPath(p) { return (p || '').replace(/^\/Users\/[^/]+/, '~'); }
+    // "Foo" -> "Foo (2)";  "Foo (2)" -> "Foo (3)"
+    function dupName(name) {
+      const m = (name || '').match(/^(.*?)\s*\((\d+)\)\s*$/);
+      return m ? m[1] + ' (' + (parseInt(m[2], 10) + 1) + ')' : (name || 'Session') + ' (2)';
+    }
+
+    // ---- New-session modal ----
+    const modal = document.getElementById('modal');
+    const mName = document.getElementById('mName');
+    const mCwd = document.getElementById('mCwd');
+    const mCli = document.getElementById('mCli');
+
+    // Load installed CLIs and build the picker (and label map for tile badges).
+    async function loadClis() {
+      try {
+        const d = await (await fetch('/clis')).json();
+        if (Array.isArray(d.clis) && d.clis.length) {
+          cliLabels = {}; mCli.innerHTML = '';
+          for (const c of d.clis) {
+            cliLabels[c.key] = c.label;
+            const opt = document.createElement('option');
+            opt.value = c.key; opt.textContent = c.label;
+            mCli.appendChild(opt);
+          }
+          defaultCli = d.default || d.clis[0].key;
+        }
+      } catch (_) { /* keep the claude-only fallback */ }
+    }
+    loadClis();
+
+    document.getElementById('newBtn').onclick = () => { modal.classList.add('open'); mName.value = ''; mCwd.value = ''; mCli.value = defaultCli; mName.focus(); };
+    document.getElementById('mCancel').onclick = () => modal.classList.remove('open');
+    document.getElementById('mCreate').onclick = createSession;
+
+    const mBrowse = document.getElementById('mBrowse');
+    mBrowse.onclick = async () => {
+      const orig = mBrowse.textContent;
+      mBrowse.disabled = true; mBrowse.textContent = 'Choose…';
+      try {
+        const start = mCwd.value.trim();
+        const res = await fetch('/pick-folder' + (start ? '?start=' + encodeURIComponent(start) : ''));
+        const data = await res.json();
+        if (data.path) { mCwd.value = data.path; mName.focus(); }
+      } catch (_) { /* dialog cancelled or unreachable — leave the field as-is */ }
+      finally { mBrowse.disabled = false; mBrowse.textContent = orig; }
+    };
+    modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
+    [mName, mCwd].forEach((inp) => inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') createSession(); }));
+    function createSession() {
+      sendWs({ t: 'create', name: mName.value, cwd: mCwd.value, cli: mCli.value || defaultCli });
+      modal.classList.remove('open');
+    }
+
+    // ---- Slash-command reference drawer (self-updating) ----
+    const cmdDrawer = document.getElementById('cmdDrawer');
+    const cmdListEl = document.getElementById('cmdList');
+    const cmdSearch = document.getElementById('cmdSearch');
+    const cmdMeta = document.getElementById('cmdMeta');
+    const cmdHint = document.getElementById('cmdHint');
+    let cmdGroups = [];
+    let cmdPoll = null;
+
+    function escHtml(s) { return (s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+    async function loadCommands() {
+      try {
+        const r = await fetch('/commands');
+        const d = await r.json();
+        cmdGroups = d.groups || [];
+        const total = cmdGroups.reduce((n, g) => n + g.commands.length, 0);
+        cmdMeta.textContent = total + ' commands';
+        renderCommands();
+      } catch (_) { cmdMeta.textContent = 'unavailable'; }
+    }
+
+    function renderCommands() {
+      const q = cmdSearch.value.trim().toLowerCase();
+      let html = '';
+      let shown = 0;
+      for (const g of cmdGroups) {
+        const matches = g.commands.filter((c) =>
+          !q || c.name.toLowerCase().includes(q) || (c.description || '').toLowerCase().includes(q));
+        if (!matches.length) continue;
+        html += '<div class="grp">' + escHtml(g.source) + '</div>';
+        for (const c of matches) {
+          shown++;
+          const ah = c.argHint ? '<span class="ah">' + escHtml(c.argHint) + '</span>' : '';
+          html += '<div class="ci" data-cmd="' + escHtml(c.name) + '" data-src="' + escHtml(g.source) + '">'
+            + '<div class="nm"><span class="arrow">›</span>' + escHtml(c.name) + ah + '</div>'
+            + (c.description ? '<div class="ds">' + escHtml(c.description) + '</div>' : '')
+            + '</div>';
+        }
+      }
+      cmdListEl.innerHTML = shown ? html : '<div class="none">No matching commands.</div>';
+    }
+
+    // Insert a command into the focused session (no Enter — let the user add
+    // args), or copy it when nothing is zoomed. Shared by the list + profile.
+    function insertCommand(cmd) {
+      if (zoomedId) {
+        sendWs({ t: 'input', id: zoomedId, data: cmd + ' ' });
+        const e2 = entries.get(zoomedId); if (e2) e2.term.focus();
+        flashHint('Inserted ' + cmd + ' into the zoomed session.');
+      } else {
+        try { navigator.clipboard.writeText(cmd); flashHint('Copied ' + cmd + ' — zoom a session to insert directly.'); }
+        catch (_) { flashHint('Zoom a session first to insert ' + cmd + '.'); }
+      }
+    }
+
+    cmdListEl.addEventListener('click', (e) => {
+      const item = e.target.closest('.ci'); if (!item) return;
+      openCmdDetail(item.dataset.cmd, item.dataset.src);
+    });
+
+    // ---- Command profile / detail view ----
+    const cmdDetail = document.getElementById('cmdDetail');
+    const cmdDetailName = document.getElementById('cmdDetailName');
+    const cmdDetailUsage = document.getElementById('cmdDetailUsage');
+    const cmdDetailSrc = document.getElementById('cmdDetailSrc');
+    const cmdDetailDesc = document.getElementById('cmdDetailDesc');
+    const cmdDetailBodyWrap = document.getElementById('cmdDetailBodyWrap');
+    let detailCmd = null;
+
+    function closeCmdDetail() {
+      cmdDetail.classList.remove('open');
+      cmdListEl.style.display = '';
+      detailCmd = null;
+    }
+
+    async function openCmdDetail(cmd, src) {
+      detailCmd = cmd;
+      cmdDetailName.textContent = cmd;
+      cmdDetailUsage.textContent = '';
+      cmdDetailSrc.textContent = src || '';
+      cmdDetailDesc.textContent = 'Loading…';
+      cmdDetailBodyWrap.innerHTML = '';
+      cmdListEl.style.display = 'none';
+      cmdDetail.classList.add('open');
+      cmdDetail.scrollTop = 0;
+      try {
+        const u = '/command-detail?name=' + encodeURIComponent(cmd) + '&source=' + encodeURIComponent(src || '');
+        const r = await fetch(u);
+        const d = await r.json();
+        if (detailCmd !== cmd) return; // user moved on while we fetched
+        cmdDetailSrc.textContent = d.source || src || '';
+        cmdDetailUsage.textContent = d.argHint ? 'Usage: ' + cmd + ' ' + d.argHint : '';
+        cmdDetailDesc.textContent = d.description || (d.body ? '' : 'No description available.');
+        if (d.body) {
+          cmdDetailBodyWrap.innerHTML = '<div class="dbodylabel">Definition</div>'
+            + '<pre class="dbody">' + escHtml(d.body) + '</pre>';
+        } else if (!d.file) {
+          cmdDetailBodyWrap.innerHTML = '<div class="dempty">Built-in command — runs inside the Claude Code CLI.</div>';
+        } else {
+          cmdDetailBodyWrap.innerHTML = '<div class="dempty">No additional details.</div>';
+        }
+      } catch (_) {
+        if (detailCmd === cmd) cmdDetailDesc.textContent = 'Could not load command details.';
+      }
+    }
+
+    document.getElementById('cmdDetailBack').onclick = closeCmdDetail;
+    document.getElementById('cmdDetailInsert').onclick = () => { if (detailCmd) insertCommand(detailCmd); };
+    document.getElementById('cmdDetailCopy').onclick = () => {
+      if (!detailCmd) return;
+      try { navigator.clipboard.writeText(detailCmd); flashHint('Copied ' + detailCmd + '.'); }
+      catch (_) { flashHint('Copy failed.'); }
+    };
+
+    let hintTimer = null;
+    const HINT_DEFAULT = 'Click a command to view what it does and how to use it.';
+    function flashHint(msg) {
+      cmdHint.textContent = msg;
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => { cmdHint.textContent = HINT_DEFAULT; }, 2600);
+    }
+
+    function openCmdDrawer() {
+      const td = document.getElementById('toolsDrawer'); if (td) td.classList.remove('open');
+      cmdDrawer.classList.add('open');
+      closeCmdDetail(); // always start on the list, not a stale profile
+      loadCommands();
+      cmdSearch.focus();
+      clearInterval(cmdPoll);
+      cmdPoll = setInterval(loadCommands, 15000); // self-updating while open
+    }
+    function closeCmdDrawer() {
+      cmdDrawer.classList.remove('open');
+      clearInterval(cmdPoll); cmdPoll = null;
+    }
+    document.getElementById('cmdRefBtn').onclick = () => cmdDrawer.classList.contains('open') ? closeCmdDrawer() : openCmdDrawer();
+    document.getElementById('cmdRefClose').onclick = closeCmdDrawer;
+    cmdSearch.addEventListener('input', () => { if (cmdDetail.classList.contains('open')) closeCmdDetail(); renderCommands(); });
+    cmdSearch.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { if (cmdDetail.classList.contains('open')) closeCmdDetail(); else closeCmdDrawer(); }
+    });
+
+    // ---- Tools & Keys drawer (MCP servers + env keys Claude Code can use) ----
+    const toolsDrawer = document.getElementById('toolsDrawer');
+    const toolsMeta = document.getElementById('toolsMeta');
+    const mcpList = document.getElementById('mcpList');
+    const envList = document.getElementById('envList');
+
+    async function loadTools() {
+      try {
+        const r = await fetch('/config-tools', { cache: 'no-store' });
+        renderTools(await r.json());
+      } catch (_) { toolsMeta.textContent = 'unavailable'; }
+    }
+
+    const TK_STATE = {
+      connected: ['#22c55e', 'connected'],
+      'needs-auth': ['#eab308', 'needs auth'],
+      pending: ['#6b7280', 'pending'],
+      error: ['#ef4444', 'error'],
+    };
+    function statusBadge(s) {
+      const m = TK_STATE[s.state] || ['#8b93a7', s.status || 'unknown'];
+      return '<span class="tk-status" style="color:' + m[0] + '" title="' + escHtml(s.status || '') + '">● ' + escHtml(m[1]) + '</span>';
+    }
+
+    function renderTools(d) {
+      d = d || {};
+      const servers = d.mcpServers || [], env = d.env || [];
+      toolsMeta.textContent = servers.length + ' tool' + (servers.length === 1 ? '' : 's') + ' · '
+        + env.length + ' key' + (env.length === 1 ? '' : 's');
+
+      // MCP servers (= the tools). Account-managed connectors are shown but can
+      // only be added/removed at claude.ai, so they get a tag instead of a 🗑.
+      let mh = '';
+      for (const s of servers) {
+        const right = s.managed
+          ? '<span class="tk-badge" title="Managed in your claude.ai account — add or remove it there">account</span>'
+          : '<button class="tk-del" title="Remove this server" data-del-mcp="' + escHtml(s.name) + '">🗑</button>';
+        mh += '<div class="tk-item">'
+          + '<div class="tk-main"><div class="tk-name">' + escHtml(s.name) + ' ' + statusBadge(s) + '</div>'
+          + '<div class="tk-sub">' + (s.transport ? '<span class="tk-badge">' + escHtml(s.transport) + '</span>' : '')
+          + escHtml(s.endpoint || '') + '</div></div>'
+          + right + '</div>';
+      }
+      if (d.mcpError) mh += '<div class="tk-empty">Could not read MCP servers: ' + escHtml(d.mcpError) + '</div>';
+      mcpList.innerHTML = mh || '<div class="tk-empty">No tools / MCP servers found.</div>';
+
+      // Env keys
+      let eh = '';
+      for (const e of env) {
+        const masked = e.secret;
+        eh += '<div class="tk-item" data-env="' + escHtml(e.key) + '">'
+          + '<div class="tk-main"><div class="tk-name">' + escHtml(e.key) + '</div>'
+          + '<div class="tk-sub"><span class="tk-val" data-full="' + escHtml(e.value) + '" data-masked="' + (masked ? '1' : '0') + '">'
+          + (masked ? maskVal(e.value) : escHtml(e.value)) + '</span>'
+          + (masked ? ' <button class="tk-reveal" title="Show / hide value">👁</button>' : '') + '</div></div>'
+          + '<button class="tk-del" title="Remove this key" data-del-env="' + escHtml(e.key) + '">🗑</button>'
+          + '</div>';
+      }
+      envList.innerHTML = eh || '<div class="tk-empty">No environment keys set.</div>';
+    }
+
+    function maskVal(v) { v = String(v || ''); return v.length <= 4 ? '••••' : '••••••' + escHtml(v.slice(-4)); }
+
+    async function postTools(payload) {
+      try {
+        const r = await fetch('/config-tools', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        });
+        const d = await r.json();
+        if (!d.ok) return { ok: false, error: d.error || 'Request failed.' };
+        renderTools(d);
+        return { ok: true };
+      } catch (_) { return { ok: false, error: 'Could not reach the server.' }; }
+    }
+
+    // Reveal / hide a masked env value.
+    envList.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.tk-reveal'); if (!btn) return;
+      const span = btn.parentElement.querySelector('.tk-val');
+      if (span.dataset.masked === '1') { span.textContent = span.dataset.full; span.dataset.masked = '0'; }
+      else { span.textContent = maskVal(span.dataset.full); span.dataset.masked = '1'; }
+    });
+
+    // Delete an MCP server or env key (delegated).
+    mcpList.addEventListener('click', async (ev) => {
+      const del = ev.target.closest('[data-del-mcp]'); if (!del) return;
+      const name = del.dataset.delMcp;
+      if (!confirm('Remove MCP server "' + name + '"? Sessions started after this won\'t have its tools.')) return;
+      const res = await postTools({ action: 'remove-mcp', name });
+      if (!res.ok) alert(res.error);
+    });
+    envList.addEventListener('click', async (ev) => {
+      const del = ev.target.closest('[data-del-env]'); if (!del) return;
+      const key = del.dataset.delEnv;
+      if (!confirm('Remove environment key "' + key + '"?')) return;
+      const res = await postTools({ action: 'remove-env', key });
+      if (!res.ok) alert(res.error);
+    });
+
+    // Add MCP server form.
+    const addMcpForm = document.getElementById('addMcpForm');
+    const mcpTransport = document.getElementById('mcpTransport');
+    const mcpUrl = document.getElementById('mcpUrl');
+    const mcpCommand = document.getElementById('mcpCommand');
+    const mcpArgs = document.getElementById('mcpArgs');
+    const mcpErr = document.getElementById('mcpErr');
+    function syncMcpFields() {
+      const stdio = mcpTransport.value === 'stdio';
+      mcpUrl.style.display = stdio ? 'none' : '';
+      mcpCommand.style.display = stdio ? '' : 'none';
+      mcpArgs.style.display = stdio ? '' : 'none';
+    }
+    mcpTransport.addEventListener('change', syncMcpFields);
+    document.getElementById('addMcpBtn').onclick = () => {
+      addMcpForm.style.display = addMcpForm.style.display === 'none' ? 'flex' : 'none';
+      mcpErr.textContent = ''; syncMcpFields();
+      if (addMcpForm.style.display !== 'none') document.getElementById('mcpName').focus();
+    };
+    document.getElementById('mcpCancel').onclick = () => { addMcpForm.style.display = 'none'; addMcpForm.reset(); };
+    addMcpForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      mcpErr.textContent = '';
+      const payload = {
+        action: 'add-mcp',
+        name: document.getElementById('mcpName').value,
+        transport: mcpTransport.value,
+        url: mcpUrl.value,
+        command: mcpCommand.value,
+        args: mcpArgs.value,
+      };
+      const res = await postTools(payload);
+      if (!res.ok) { mcpErr.textContent = res.error; return; }
+      addMcpForm.reset(); addMcpForm.style.display = 'none';
+    });
+    // Keep typed keystrokes from reaching the wall's Alt-nav shortcuts.
+    addMcpForm.addEventListener('keydown', (e) => e.stopPropagation());
+
+    // Add env key form.
+    const addEnvForm = document.getElementById('addEnvForm');
+    const envErr = document.getElementById('envErr');
+    document.getElementById('addEnvBtn').onclick = () => {
+      addEnvForm.style.display = addEnvForm.style.display === 'none' ? 'flex' : 'none';
+      envErr.textContent = '';
+      if (addEnvForm.style.display !== 'none') document.getElementById('envKey').focus();
+    };
+    document.getElementById('envCancel').onclick = () => { addEnvForm.style.display = 'none'; addEnvForm.reset(); };
+    addEnvForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      envErr.textContent = '';
+      const res = await postTools({
+        action: 'set-env',
+        key: document.getElementById('envKey').value,
+        value: document.getElementById('envValue').value,
+      });
+      if (!res.ok) { envErr.textContent = res.error; return; }
+      addEnvForm.reset(); addEnvForm.style.display = 'none';
+    });
+    addEnvForm.addEventListener('keydown', (e) => e.stopPropagation());
+
+    // Open/close the drawer. Only one side-drawer open at a time.
+    function openToolsDrawer() {
+      if (typeof closeCmdDrawer === 'function') closeCmdDrawer();
+      toolsDrawer.classList.add('open');
+      loadTools();
+    }
+    function closeToolsDrawer() { toolsDrawer.classList.remove('open'); }
+    document.getElementById('toolsBtn').onclick = () => toolsDrawer.classList.contains('open') ? closeToolsDrawer() : openToolsDrawer();
+    document.getElementById('toolsClose').onclick = closeToolsDrawer;
+
+    loadCommands(); // prime the catalog so the drawer count is ready before it's opened
+
+    connect();
+  })();
+  </script>
+
+  <!-- Bottom usage gauges: poll the rolling 5-hour limit used per CLI -->
+  <script>
+  (function () {
+    function fillColor(p) { return p >= 85 ? '#ef4444' : p >= 60 ? '#eab308' : '#22c55e'; }
+    function fmtReset(iso) {
+      if (!iso) return '';
+      const d = new Date(iso); if (isNaN(d)) return '';
+      const ms = d - new Date();
+      if (ms <= 0) return 'resets now';
+      const mins = Math.round(ms / 60000);
+      let left;
+      if (mins >= 1440) left = Math.round(mins / 1440) + 'd';
+      else if (mins >= 60) left = Math.round(mins / 60) + 'h';
+      else left = mins + 'm';
+      return 'resets ' + left;
+    }
+    function paint(el, u) {
+      const fill = el.querySelector('.ufill');
+      const pct = el.querySelector('.upct');
+      const reset = el.querySelector('.ureset');
+      if (!u || typeof u.pct !== 'number') {
+        // Keep the last value on screen if we ever had one; only show "no data"
+        // before the first successful reading.
+        if (el.dataset.hadValue) { el.classList.add('stale'); return; }
+        el.classList.add('stale'); fill.style.width = '0%';
+        pct.textContent = '—'; reset.textContent = 'no data';
+        return;
+      }
+      el.dataset.hadValue = '1';
+      el.classList.remove('stale');
+      const p = Math.max(0, Math.min(100, u.pct));
+      fill.style.width = p + '%';
+      fill.style.background = fillColor(p);
+      pct.textContent = p + '%';
+      reset.textContent = fmtReset(u.resetsAt);
+    }
+    function paintAll(d) {
+      d = d || {};
+      const c = d.claude || {}, x = d.codex || {};
+      paint(document.getElementById('ug5hClaude'), c.fiveHour);
+      paint(document.getElementById('ug5hCodex'), x.fiveHour);
+      paint(document.getElementById('ug7dClaude'), c.weekly);
+      paint(document.getElementById('ug7dCodex'), x.weekly);
+    }
+    async function tick() {
+      try {
+        const r = await fetch('/usage', { cache: 'no-store' });
+        paintAll(await r.json());
+      } catch (_) { paintAll(null); }
+    }
+    tick();
+    setInterval(tick, 30000);
+  })();
+  </script>
+</body>
+</html>

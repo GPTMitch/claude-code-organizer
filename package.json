@@ -1,0 +1,20 @@
+{
+  "name": "claude-code-organizer",
+  "version": "1.0.0",
+  "description": "A TV-wall dashboard for running and organizing multiple Claude Code CLI sessions.",
+  "main": "server.js",
+  "bin": { "cco": "server.js" },
+  "scripts": {
+    "start": "node server.js",
+    "install-hooks": "node install-hooks.js",
+    "uninstall-hooks": "node install-hooks.js --uninstall"
+  },
+  "keywords": ["claude-code", "tui", "dashboard", "pty"],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "ws": "^8.21.0"
+  }
+}
