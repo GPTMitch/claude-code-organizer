@@ -465,7 +465,87 @@ const TOOLS = [
     },
     run: async (a) => {
       const r = await api('/personality/remember', { title: a.title, body: a.body, weight: a.weight });
-      return text(`status: remembered "${r.lesson.title}" (weight ${r.lesson.weight})`);
+      // The lesson FILE is the prompt source and is hand-editable, so it is
+      // written first and is what "remembered" means. The graph copy is what
+      // makes the lesson findable by `recall` alongside everything else — a
+      // second, weaker claim on the same fact. If it fails the lesson is still
+      // saved, and saying otherwise would be the lie that matters here.
+      let linked = true;
+      try {
+        await api('/memory/write', {
+          kind: 'lesson', title: a.title, body: a.body, weight: a.weight, source: 'lessons/',
+        });
+      } catch (_) { linked = false; }
+      return text(`status: remembered "${r.lesson.title}" (weight ${r.lesson.weight})`
+        + (linked ? '' : ' — saved to your lessons, but not added to the memory graph'));
+    },
+  },
+  {
+    name: 'recall',
+    description:
+      'Search everything you have ever written down — memories, lessons, notes, research — and get back each '
+      + 'match together with what it is LINKED to. The links are the point: the thing you half-remember is '
+      + 'usually attached to the thing you actually need. '
+      + 'Call this BEFORE saying you do not know something or have not looked into it. Your conversation does '
+      + 'not carry between sessions, but this record does, so "I have never seen that" is a claim you can '
+      + 'only make after checking.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        about: { type: 'string', description: 'What you are trying to remember — a person, a project, a decision, a company.' },
+      },
+      required: ['about'],
+    },
+    run: async (a) => {
+      const r = await api(`/memory/search?${qs({ q: a.about, limit: 8 })}`, null, 'GET');
+      const hits = r.results || [];
+      if (!hits.length) return text(`status: nothing on record about "${a.about}"`);
+
+      const parts = [];
+      for (const hit of hits.slice(0, 5)) {
+        let detail = null;
+        // A turn has no node in the graph, and a lookup that 404s is normal
+        // here rather than a failure — report the hit either way.
+        try { detail = await api(`/memory/node/${encodeURIComponent(hit.ref)}`, null, 'GET'); } catch (_) { detail = null; }
+        const head = `## ${hit.title} [${hit.kind}${hit.agent ? ` · ${hit.agent}` : ''}]`;
+        const bodyText = detail && detail.node ? String(detail.node.body || '').slice(0, 800) : String(hit.excerpt || '');
+        const near = (detail && detail.neighbours) || [];
+        parts.push([
+          head,
+          bodyText,
+          near.length
+            ? `linked to: ${near.map((n) => `${n.node.title} (${n.kind === 'refers' ? 'explicit link' : `related ${n.strength}`})`).join(', ')}`
+            : 'linked to: nothing yet',
+        ].join('\n'));
+      }
+      if (hits.length > 5) parts.push(`(${hits.length - 5} weaker match${hits.length - 5 === 1 ? '' : 'es'} not shown)`);
+      return text(parts.join('\n\n'));
+    },
+  },
+  {
+    name: 'search_history',
+    description:
+      'Full-text search over the actual record of everything the agency has written down: past conversation '
+      + 'turns, shared notes, research jobs and memories. This reads the database, not your recollection of it '
+      + '— use it whenever the honest answer is "I think we discussed this" rather than guessing at what was '
+      + 'said. Returns matches with a highlighted excerpt; use `recall` instead when you want what a match is '
+      + 'connected to.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Words to look for. Matching is literal, so a name or a phrase works better than a question.' },
+        kind: { type: 'string', description: 'Optional filter: turn, note, research, fact, lesson.' },
+      },
+      required: ['query'],
+    },
+    run: async (a) => {
+      const r = await api(`/memory/search?${qs({ q: a.query, kind: a.kind, limit: 25 })}`, null, 'GET');
+      const hits = r.results || [];
+      if (!hits.length) return text(`status: nothing in the record matches "${a.query}"`);
+      return text(hits.map((h) => {
+        const when = h.at ? new Date(Number(h.at)).toISOString().slice(0, 10) : '';
+        return `- [${h.kind}${h.agent ? ` · ${h.agent}` : ''}${when ? ` · ${when}` : ''}] ${h.title}\n    ${String(h.excerpt || '').replace(/\s+/g, ' ')}\n    ref: ${h.ref}`;
+      }).join('\n'));
     },
   },
   {

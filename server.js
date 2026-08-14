@@ -924,7 +924,8 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 // own routes. It gets the session map and the wall's status/broadcast functions
 // so a pending approval flips the agent's tile red through the SAME path as any
 // other attention state — including the CCO_NOTIFY_CMD iMessage hook.
-const { createAgencyRoutes } = require('./src/agency/routes');
+const agencyRoutes = require('./src/agency/routes');
+const { createAgencyRoutes } = agencyRoutes;
 const handleAgency = createAgencyRoutes({
   sessions, setStatus, broadcast, notifyExternal, port: PORT,
   // Spawning is the Organizer's job, not the agency module's — it owns the PTY
@@ -941,7 +942,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   // Returns true when it handled the request; anything else falls through.
-  if (/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat|research|notes|calendar)(\/|$)/.test(url.pathname)) {
+  if (agencyRoutes.AGENCY_PREFIX.test(url.pathname)) {
     handleAgency(req, res, url).catch((err) => {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: String(err.message || err) }));

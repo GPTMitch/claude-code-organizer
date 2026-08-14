@@ -39,7 +39,7 @@ const AGENCY_TOOLS = [
   'bus_post', 'bus_read',
   'task_create', 'task_list', 'task_claim', 'task_complete',
   'list_agents', 'spawn_agent',
-  'ask_human', 'secret_use', 'whoami', 'remember', 'forget',
+  'ask_human', 'secret_use', 'whoami', 'remember', 'forget', 'recall', 'search_history',
   'send_email', 'email_await', 'email_search',
   'research_note', 'research_finish', 'note_write', 'note_read', 'calendar_read', 'my_work',
   'browser_open', 'browser_snapshot', 'browser_click', 'browser_type',

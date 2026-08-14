@@ -128,6 +128,62 @@ create table if not exists notes (
   updated_at integer not null
 );
 create index if not exists notes_updated on notes (updated_at desc);
+
+-- Memories. Distinct from a lesson (how to work) and a note (a document): a
+-- memory is a fact worth carrying — a person, a project, a decision, a
+-- preference. "uses" counts how often recall actually surfaced it, which is the
+-- only honest measure of whether it earns its place; age is not.
+create table if not exists memories (
+  id         integer primary key autoincrement,
+  agent      text not null,
+  kind       text not null default 'fact',
+  title      text not null,
+  body       text not null default '',
+  weight     integer not null default 1,
+  uses       integer not null default 0,
+  source     text not null default '',
+  created_at integer not null,
+  updated_at integer not null,
+  last_used  integer,
+  unique (agent, title)
+);
+create index if not exists memories_agent on memories (agent, updated_at desc);
+
+-- Full-text search over everything the agency has ever written down. Hermes
+-- gets this right: the answer to "have I seen this before" should come from the
+-- database, not from a model's recollection of the database.
+create virtual table if not exists search using fts5(
+  ref unindexed, kind unindexed, agent unindexed, at unindexed, title, body
+);
+
+-- Turn transcripts, so an agent can search its own past conversations rather
+-- than insisting it never had them.
+create table if not exists turns (
+  id       integer primary key autoincrement,
+  agent    text not null,
+  surface  text not null default 'chat',
+  role     text not null,
+  text     text not null,
+  ts       integer not null
+);
+create index if not exists turns_agent on turns (agent, id desc);
+
+-- Scheduled autonomous work.
+create table if not exists schedules (
+  id         integer primary key autoincrement,
+  agent      text not null,
+  kind       text not null default 'prompt',
+  title      text not null,
+  body       text not null default '',
+  every_ms   integer not null,
+  enabled    integer not null default 1,
+  last_run   integer,
+  next_run   integer not null,
+  last_result text,
+  runs       integer not null default 0,
+  created_at integer not null
+);
+create index if not exists schedules_next on schedules (enabled, next_run);
 `;
 
 const TASK_STATUS = new Set(['open', 'claimed', 'done', 'failed', 'cancelled']);
@@ -381,7 +437,128 @@ const listNotes = (limit = 100) => open()
   .prepare('select * from notes order by updated_at desc limit ?').all(Math.min(Number(limit) || 100, 500));
 const deleteNote = (title) => open().prepare('delete from notes where title = ?').run(String(title)).changes > 0;
 
+
+// --- memories ---------------------------------------------------------------
+
+function writeMemory({ agent, kind, title, body, weight, source }) {
+  const ts = now();
+  open().prepare(`
+    insert into memories (agent, kind, title, body, weight, source, created_at, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?)
+    on conflict(agent, title) do update set
+      body = excluded.body, kind = excluded.kind, weight = excluded.weight,
+      source = excluded.source, updated_at = excluded.updated_at
+  `).run(String(agent), String(kind || 'fact'), String(title), String(body || ''),
+    Math.max(1, Math.min(5, Number(weight) || 1)), String(source || ''), ts, ts);
+  const row = getMemory(agent, title);
+  index({ ref: `mem:${row.id}`, kind: row.kind, agent, at: row.updated_at, title, body });
+  return row;
+}
+const getMemory = (agent, title) => open()
+  .prepare('select * from memories where agent = ? and title = ?').get(String(agent), String(title)) || null;
+const listMemories = (agent, limit = 500) => (agent
+  ? open().prepare('select * from memories where agent = ? order by updated_at desc limit ?').all(String(agent), Number(limit) || 500)
+  : open().prepare('select * from memories order by updated_at desc limit ?').all(Number(limit) || 500));
+function forgetMemory(agent, title) {
+  const row = getMemory(agent, title);
+  if (!row) return false;
+  open().prepare('delete from memories where id = ?').run(row.id);
+  unindex(`mem:${row.id}`);
+  return true;
+}
+/** Recall bumps `uses`. A memory that keeps proving useful should outrank a newer one. */
+function usedMemory(id) {
+  open().prepare('update memories set uses = uses + 1, last_used = ? where id = ?').run(now(), Number(id));
+}
+
+// --- search -----------------------------------------------------------------
+
+function index({ ref, kind, agent, at, title, body }) {
+  const d = open();
+  d.prepare('delete from search where ref = ?').run(String(ref));
+  d.prepare('insert into search (ref, kind, agent, at, title, body) values (?, ?, ?, ?, ?, ?)')
+    .run(String(ref), String(kind || ''), String(agent || ''), Number(at) || now(),
+      String(title || ''), String(body || ''));
+}
+const unindex = (ref) => open().prepare('delete from search where ref = ?').run(String(ref));
+
+/**
+ * FTS5 rejects a query containing bare punctuation, so a user typing an email
+ * address or "don't" would get an exception rather than results. Quoting each
+ * token turns every input into a valid phrase query — the search stays literal,
+ * which for "have I seen this before" is the right behaviour anyway.
+ */
+function ftsQuery(q) {
+  const toks = String(q || '').match(/[\p{L}\p{N}][\p{L}\p{N}'@.\-_]*/gu) || [];
+  if (!toks.length) return '';
+  return toks.map((t) => `"${t.replace(/"/g, '')}"`).join(' ');
+}
+
+function searchAll(q, { kind, agent, limit = 25 } = {}) {
+  const query = ftsQuery(q);
+  if (!query) return [];
+  const where = ['search match ?'];
+  const args = [query];
+  if (kind) { where.push('kind = ?'); args.push(String(kind)); }
+  if (agent) { where.push('agent = ?'); args.push(String(agent)); }
+  args.push(Math.min(Number(limit) || 25, 100));
+  try {
+    return open().prepare(
+      `select ref, kind, agent, at, title, snippet(search, 5, '«', '»', '…', 18) as excerpt, rank
+       from search where ${where.join(' and ')} order by rank limit ?`).all(...args);
+  } catch (_) { return []; }
+}
+
+// --- turns ------------------------------------------------------------------
+
+function recordTurn({ agent, surface, role, text }) {
+  const ts = now();
+  const r = open().prepare('insert into turns (agent, surface, role, text, ts) values (?, ?, ?, ?, ?)')
+    .run(String(agent), String(surface || 'chat'), String(role), String(text || ''), ts);
+  index({ ref: `turn:${r.lastInsertRowid}`, kind: 'turn', agent, at: ts,
+    title: `${surface || 'chat'} · ${role}`, body: String(text || '') });
+  return Number(r.lastInsertRowid);
+}
+const listTurns = (agent, limit = 50) => open()
+  .prepare('select * from turns where agent = ? order by id desc limit ?').all(String(agent), Number(limit) || 50);
+
+// --- schedules --------------------------------------------------------------
+
+function createSchedule({ agent, kind, title, body, everyMs, firstRunAt }) {
+  const ts = now();
+  const every = Math.max(60000, Number(everyMs) || 3600000);
+  const r = open().prepare(`
+    insert into schedules (agent, kind, title, body, every_ms, next_run, created_at)
+    values (?, ?, ?, ?, ?, ?, ?)`)
+    .run(String(agent), String(kind || 'prompt'), String(title), String(body || ''),
+      every, Number(firstRunAt) || (ts + every), ts);
+  return getSchedule(Number(r.lastInsertRowid));
+}
+const getSchedule = (id) => open().prepare('select * from schedules where id = ?').get(Number(id)) || null;
+const listSchedules = () => open().prepare('select * from schedules order by next_run').all();
+const setScheduleEnabled = (id, on) => open()
+  .prepare('update schedules set enabled = ? where id = ?').run(on ? 1 : 0, Number(id)).changes > 0;
+const deleteSchedule = (id) => open().prepare('delete from schedules where id = ?').run(Number(id)).changes > 0;
+/**
+ * Claim the schedules that are due, atomically pushing `next_run` forward
+ * BEFORE the work runs. If the runner crashes mid-job the schedule has already
+ * moved on — a job that fires twice because a retry re-read a due row is worse
+ * than one that skips a cycle, since these send email.
+ */
+function claimDueSchedules(nowMs = now()) {
+  const d = open();
+  const due = d.prepare('select * from schedules where enabled = 1 and next_run <= ?').all(Number(nowMs));
+  for (const s of due) {
+    d.prepare('update schedules set next_run = ?, last_run = ?, runs = runs + 1 where id = ?')
+      .run(Number(nowMs) + s.every_ms, Number(nowMs), s.id);
+  }
+  return due;
+}
+const finishSchedule = (id, result) => open()
+  .prepare('update schedules set last_result = ? where id = ?').run(String(result || '').slice(0, 2000), Number(id));
+
 function close() { if (db) { db.close(); db = null; } }
+
 
 module.exports = {
   DB_FILE, TASK_STATUS, APPROVAL_STATUS,
@@ -393,4 +570,9 @@ module.exports = {
   createResearch, getResearch, addSource, finishResearch, setResearchSession, listResearch,
   joinChannel, leaveChannel, channelMembers, channelsFor,
   writeNote, getNote, listNotes, deleteNote,
+  writeMemory, getMemory, listMemories, forgetMemory, usedMemory,
+  index, unindex, searchAll, ftsQuery,
+  recordTurn, listTurns,
+  createSchedule, getSchedule, listSchedules, setScheduleEnabled, deleteSchedule,
+  claimDueSchedules, finishSchedule,
 };

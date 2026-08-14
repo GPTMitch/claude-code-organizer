@@ -1,4 +1,12 @@
 'use strict';
+
+// The set of URL prefixes the agency owns. Exported and used by BOTH the module
+// and server.js, because it was duplicated verbatim in the two files and adding
+// a route family to only one produced a plain-text "not found" from the static
+// handler — with nothing to distinguish "route missing" from "prefix missing".
+// A second copy of a routing table is a trap that springs later, quietly.
+const AGENCY_PREFIX = /^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat|research|notes|calendar|memory|skills|schedules)(\/|$)/;
+
 // ---------------------------------------------------------------------------
 // Agency HTTP surface — everything agents and the wall UI talk to.
 // ---------------------------------------------------------------------------
@@ -22,6 +30,7 @@ const gmail = require('../vault/gmail');
 const addr = require('../vault/addresses');
 const { maySendNow } = require('../vault/sending');
 const personality = require('../agents/personality');
+const memgraph = require('../memory/graph');
 const chat = require('./chat');
 const research = require('./research');
 const calendar = require('../vault/calendar');
@@ -145,6 +154,55 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
     }
   }
 
+  /**
+   * Assemble the memory graph from every store that holds something worth
+   * linking.
+   *
+   * Research rows are re-read one at a time because `listResearch` deliberately
+   * omits sources — and a research answer without the notes underneath it is
+   * the half that contains all the specifics, which is exactly what the linker
+   * needs to relate it to anything.
+   *
+   * `since` filters AFTER the build rather than before it, so an older memory
+   * still contributes its edges to a newer one; filtering the inputs would show
+   * a recent node as isolated when it is not.
+   */
+  function memoryGraph({ agent, since = 0 } = {}) {
+    const memories = db.listMemories(agent || undefined);
+    const notes = db.listNotes(500).filter((n) => !agent || n.author === agent);
+    const research = db.listResearch(200)
+      .filter((r) => !agent || r.agent === agent)
+      .map((r) => db.getResearch(r.id) || r);
+
+    const lessons = [];
+    for (const a of registry.listAgents()) {
+      if (agent && a.slug !== agent) continue;
+      for (const l of personality.listLessons(a.slug)) lessons.push({ ...l, agent: a.slug });
+    }
+
+    const g = memgraph.build({ memories, notes, research, lessons });
+    if (!since) return g;
+
+    const keep = new Set(g.nodes.filter((n) => n.at >= since).map((n) => n.id));
+    const nodes = g.nodes.filter((n) => keep.has(n.id));
+    const edges = g.edges.filter((e) => keep.has(e.source) && keep.has(e.target));
+    return {
+      nodes,
+      edges,
+      stats: {
+        ...g.stats,
+        nodes: nodes.length,
+        edges: edges.length,
+        explicit: edges.filter((e) => e.kind === 'refers').length,
+        inferred: edges.filter((e) => e.kind === 'relates').length,
+        isolated: nodes.filter((n) => !edges.some((e) => e.source === n.id || e.target === n.id)).length,
+        byKind: nodes.reduce((acc, n) => { acc[n.kind] = (acc[n.kind] || 0) + 1; return acc; }, {}),
+        span: nodes.length ? [nodes[0].at, nodes[nodes.length - 1].at] : [0, 0],
+        since,
+      },
+    };
+  }
+
   function postEvent({ channel, author, kind, body, ref }) {
     const payload = { channel, author, kind, body };
     const event = db.appendEvent({ ...payload, ref, sig: sign(author, payload) });
@@ -156,7 +214,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat|research|notes|calendar)(\/|$)/.test(p)) return false;
+    if (!AGENCY_PREFIX.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -476,6 +534,53 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
         return n ? json(res, 200, { note: n }) : json(res, 404, { error: 'no such note' });
       }
 
+      // --- memory -----------------------------------------------------------
+      //
+      // One view over four stores. Nothing is copied into a second table: the
+      // graph is PROJECTED on read from memories, notes, research and the
+      // lesson files, so editing a lesson by hand can never leave a stale
+      // duplicate behind that still looks correct.
+      if (GET && p === '/memory/graph') {
+        return json(res, 200, { graph: memoryGraph({ agent: q('agent'), since: Number(q('since') || 0) }) });
+      }
+
+      if (POST && p === '/memory/write') {
+        if (!body.title) return json(res, 400, { error: 'title is required' });
+        const memory = db.writeMemory({
+          agent: body.agent || 'mitchell', kind: body.kind, title: body.title,
+          body: body.body, weight: body.weight, source: body.source,
+        });
+        broadcast({ t: 'memory_changed' });
+        return json(res, 200, { memory });
+      }
+
+      if (POST && p === '/memory/forget') {
+        const forgotten = db.forgetMemory(body.agent || 'mitchell', body.title);
+        broadcast({ t: 'memory_changed' });
+        return json(res, 200, { forgotten });
+      }
+
+      if (GET && p === '/memory/search') {
+        return json(res, 200, {
+          results: db.searchAll(q('q'), { kind: q('kind'), agent: q('agent'), limit: Number(q('limit') || 25) }),
+        });
+      }
+
+      // A single node plus what it is attached to. Recall REINFORCES: reading a
+      // memory bumps its use count, which is the only honest measure of whether
+      // it earns its place — age is not.
+      if (GET && p.startsWith('/memory/node/')) {
+        const id = decodeURIComponent(p.slice('/memory/node/'.length));
+        const g = memoryGraph({});
+        const node = g.nodes.find((n) => n.id === id);
+        if (!node) return json(res, 404, { error: 'no such node' });
+        if (id.startsWith('mem:')) {
+          const memId = Number(id.slice('mem:'.length));
+          if (memId) { try { db.usedMemory(memId); } catch (_) { /* recall must not fail on bookkeeping */ } }
+        }
+        return json(res, 200, { node, neighbours: memgraph.neighbours(g, id) });
+      }
+
       // --- channel membership + addressing an agent in a channel ------------
       if (POST && p === '/channels/join') {
         db.joinChannel(body.channel, body.slug || body.agent);
@@ -612,4 +717,4 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
   return handleAgency;
 }
 
-module.exports = { createAgencyRoutes };
+module.exports = { AGENCY_PREFIX, createAgencyRoutes };

@@ -97,6 +97,7 @@
   <div class="brand" style="padding-top:14px">Channels</div>
   <div id="channels"></div>
   <div class="rail-foot">
+    <button class="navbtn" data-pane="memory">Memory map <b id="memcount"></b></button>
     <button class="navbtn" data-pane="research">Research <b id="running"></b></button>
     <button class="navbtn" data-pane="notes">Notes</button>
     <button class="navbtn" data-pane="calendar">Calendar</button>
@@ -121,6 +122,8 @@
 </main>
 
 <div id="pane" hidden></div>
+
+<script src="/memory-map.js"></script>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -281,6 +284,13 @@ $('#reset').onclick = async () => {
 // --- panes ------------------------------------------------------------------
 
 const PANES = {
+  // Returns a mount function rather than HTML: the map draws to a canvas, which
+  // needs a real element in the document and its measured size.
+  async memory() {
+    const { graph } = await get('/memory/graph');
+    if (!graph) throw new Error('the memory graph could not be loaded');
+    return (host) => { mapView = mountMemoryMap(host, graph); };
+  },
   async research() {
     const { research = [] } = await get('/research');
     const form = `<div class="card">
@@ -370,10 +380,27 @@ for (const b of document.querySelectorAll('.navbtn')) {
   b.onclick = async () => { pane = b.dataset.pane; await drawPane(); };
 }
 
+let mapView = null;
+
 async function drawPane() {
   if (!pane) return;
-  $('#pane').hidden = false;
-  $('#pane').innerHTML = await PANES[pane]();
+  const host = $('#pane');
+  host.hidden = false;
+  if (mapView) { mapView.destroy(); mapView = null; }
+  // Loading and error are real states, not an assumption that fetches succeed:
+  // a pane that renders nothing on failure is indistinguishable from one whose
+  // data is genuinely empty.
+  host.innerHTML = '<div class="empty" style="margin-top:18vh"><h2>Loading…</h2></div>';
+  let out;
+  try { out = await PANES[pane](); }
+  catch (err) {
+    host.innerHTML = `<div class="card alert"><b>Could not load this</b>
+      <pre>${esc(err && err.message || err)}</pre>
+      <button class="ghost" onclick="drawPane()" style="margin-top:8px">Try again</button></div>`;
+    return;
+  }
+  if (typeof out === 'function') { host.innerHTML = ''; out(host); return; }
+  host.innerHTML = out;
   for (const btn of $('#pane').querySelectorAll('button.act[data-id]')) {
     btn.onclick = async () => {
       for (const x of $('#pane').querySelectorAll('button.act')) x.disabled = true;
@@ -423,6 +450,8 @@ async function refreshBadge() {
   const { research = [] } = await get('/research');
   const running = research.filter((r) => r.status === 'running').length;
   $('#running').textContent = running || '';
+  const { graph } = await get('/memory/graph');
+  $('#memcount').textContent = (graph && graph.stats && graph.stats.nodes) || '';
 }
 
 loadAgents(); refreshBadge();
@@ -435,6 +464,7 @@ try {
     if (['approval','approvals_changed'].includes(t)) { refreshBadge(); if (pane) drawPane(); }
     if (t === 'agents_changed') loadAgents();
     if (t === 'research_changed') { refreshBadge(); if (pane === 'research') drawPane(); }
+    if (t === 'memory_changed') { refreshBadge(); if (pane === 'memory') drawPane(); }
     if (t === 'channels_changed' && mode === 'channel') openChannel(channel);
   };
 } catch (_) {}

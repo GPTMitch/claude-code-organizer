@@ -1,0 +1,40 @@
+{
+  "project": "Milo Agency — visual memory + Hermes parity",
+  "branchName": "feature/agency",
+  "stories": [
+    {"id":"S1","title":"Memory graph engine + tests","priority":1,"type":"backend",
+     "description":"src/memory/graph.js: nodes projected from lessons/memories/notes/research; edges from [[refs]], co-occurrence and salience-weighted term overlap. DB: memories, search(fts5), turns, schedules.",
+     "acceptanceCriteria":["explicit refs, ubiquity rule and edge cap each mutation-verified","npm test green"],
+     "passes":true,"attempts":1,"blocked":false,"notes":"done before the loop was set up; 13 tests, 3 mutations verified"},
+
+    {"id":"S2","title":"Memory routes + MCP tools (remember/recall/search)","priority":2,"type":"backend",
+     "description":"HTTP: GET /memory/graph, POST /memory/write|forget, GET /memory/search, GET /memory/node/:id. MCP tools: remember (upgraded to write the graph), recall (returns a memory AND its neighbours), search_history (FTS over turns/notes/research/memories). Recall must bump uses.",
+     "acceptanceCriteria":["recall returns neighbours, not just the node","search survives punctuation and email addresses without throwing","tools pre-allowed in AGENCY_TOOLS","npm test green"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""},
+
+    {"id":"S3","title":"Network map: canvas force graph that replays growth","priority":3,"type":"frontend",
+     "description":"A Memory pane in public/app.html: hand-written force simulation on canvas. Nodes coloured by kind, sized by degree, edges styled by kind (explicit solid, inferred faint). Time scrubber replays accumulation. Click a node to read it and see its links. No libraries.",
+     "acceptanceCriteria":["renders the real graph from /memory/graph","scrubbing to t=0 shows an empty map and to t=end shows all of it","click selects and shows body + neighbours","keyboard reachable, visible focus, 44px targets","Layr score >=85"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""},
+
+    {"id":"S4","title":"Turn capture + self-improvement review (Hermes)","priority":4,"type":"backend",
+     "description":"Record every chat/channel turn into `turns` and the FTS index. After a turn, a cheap background review asks the agent what it learned; anything durable is written as a memory with provenance. Must never block the reply and never send anything.",
+     "acceptanceCriteria":["a turn is searchable immediately after it happens","review runs after the reply is returned, not before","review failure cannot fail the turn","npm test green"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""},
+
+    {"id":"S5","title":"Skills: progressive-disclosure knowledge docs","priority":5,"type":"backend",
+     "description":"~/.milo/skills/<name>/SKILL.md with frontmatter. Agents see names+descriptions only; skill_load pulls the body on demand. Ship two real skills so the feature is usable on arrival.",
+     "acceptanceCriteria":["prompt lists skills without their bodies","skill_load returns the body","a malformed skill is skipped, not fatal","npm test green"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""},
+
+    {"id":"S6","title":"Scheduled autonomous work","priority":6,"type":"backend",
+     "description":"schedules table already exists. Runner claims due rows atomically (next_run pushed BEFORE the work), runs the agent headless, records the result. UI to add/pause/delete. Sending stays subject to both gates and the daily cap.",
+     "acceptanceCriteria":["a crash mid-job cannot re-fire the same slot","disabled schedules never run","a scheduled send still obeys provenance + voice + cap","npm test green"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""},
+
+    {"id":"S7","title":"App shell polish + full-app Layr pass","priority":7,"type":"frontend",
+     "description":"Wire Memory/Research/Notes/Calendar/Schedules into the rail with counts; empty, loading and error states everywhere; keyboard nav; rebuild Milo.app and verify it launches and reaches the backend.",
+     "acceptanceCriteria":["every pane has empty+loading+error states","Milo.app launches and loads the UI","Layr score >=85 for the workspace","npm test green"],
+     "passes":false,"attempts":0,"blocked":false,"notes":""}
+  ]
+}
