@@ -6,9 +6,16 @@
 // SQLite via node:sqlite, built into Node 26, so the dependency list stays
 // node-pty + ws.
 //
-// Single-writer by design: only the Organizer process opens this file. Agents
-// (and their MCP servers, which are separate processes) reach it over HTTP.
-// That removes cross-process lock contention entirely rather than managing it.
+// Single-writer by INTENTION: agents and their MCP servers reach this over HTTP
+// rather than opening the file, so in normal operation one process writes.
+//
+// That is a convention, not a guarantee, and it is worth being precise because
+// an earlier version of this comment claimed contention was removed "entirely".
+// It is not: try-agency.sh defaults to the same MILO_HOME as an already-running
+// Organizer, so the documented way to try this system opens a second writer, and
+// a `MILO_DB=… node -e` one-liner opens a third. Contention is therefore managed
+// here — a busy timeout so a contended write waits, and compare-and-swap where
+// running something twice would be worse than not running it.
 //
 // `events` is append-only. Nothing in this module updates or deletes a row in
 // it — the history of what agents did to your accounts is the one thing that
@@ -24,6 +31,13 @@ const DB_FILE = process.env.MILO_DB || path.join(MILO_HOME, 'agency.db');
 const SCHEMA = `
 pragma journal_mode = wal;
 pragma foreign_keys = on;
+-- Contention is real: try-agency.sh defaults to the same MILO_HOME as a running
+-- Organizer, so two processes on one file is the DOCUMENTED way to try this.
+-- Without a busy timeout the loser of a write race throws "database is locked",
+-- and the scheduler's tick catches that as "nothing due" — every schedule then
+-- stops forever with no signal. Waiting five seconds is the correct behaviour
+-- for a contended write that will succeed in milliseconds.
+pragma busy_timeout = 5000;
 
 create table if not exists events (
   id       integer primary key autoincrement,
@@ -191,12 +205,33 @@ const APPROVAL_STATUS = new Set(['pending', 'approved', 'denied', 'expired']);
 
 let db = null;
 
+/** A synchronous sleep. node:sqlite is synchronous, so the retry must be too. */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function open() {
   if (db) return db;
   fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-  db = new DatabaseSync(DB_FILE);
-  db.exec(SCHEMA);
-  return db;
+  // `timeout` installs SQLite's busy handler, which covers ordinary contention.
+  db = new DatabaseSync(DB_FILE, { timeout: 5000 });
+
+  // Applying the schema is retried, because the busy handler does NOT cover it.
+  // `pragma journal_mode = wal` wants an exclusive lock and returns SQLITE_BUSY
+  // immediately rather than waiting, so two processes starting at the same
+  // instant — an Organizer and try-agency.sh, say — had one of them throw
+  // "database is locked" on startup roughly one time in six. Every statement in
+  // SCHEMA is `if not exists`, so re-running it is free and idempotent.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try { db.exec(SCHEMA); return db; }
+    catch (err) {
+      lastErr = err;
+      if (!/lock|busy/i.test(String(err && err.message))) throw err;
+      sleepSync(25 + attempt * 25);       // ~1.9s total, well past any real setup
+    }
+  }
+  throw lastErr;
 }
 
 const now = () => Date.now();
@@ -547,12 +582,50 @@ const deleteSchedule = (id) => open().prepare('delete from schedules where id = 
  */
 function claimDueSchedules(nowMs = now()) {
   const d = open();
-  const due = d.prepare('select * from schedules where enabled = 1 and next_run <= ?').all(Number(nowMs));
-  for (const s of due) {
-    d.prepare('update schedules set next_run = ?, last_run = ?, runs = runs + 1 where id = ?')
-      .run(Number(nowMs) + s.every_ms, Number(nowMs), s.id);
+  const at = Number(nowMs);
+
+  // BEGIN IMMEDIATE, not a bare read-then-write.
+  //
+  // `busy_timeout` alone does not cover this. In WAL mode a connection that
+  // reads first and then tries to write is asking to UPGRADE a deferred
+  // transaction, and SQLite returns SQLITE_BUSY for that immediately without
+  // ever calling the busy handler — because waiting could deadlock two readers
+  // both wanting to write. So the timeout appears to work until two runners
+  // actually overlap, which is the one moment it needed to.
+  //
+  // Taking the write lock up front means the busy handler DOES apply: the loser
+  // waits and then reads a state where the slot has already moved, instead of
+  // throwing a lock error that the runner catches as "nothing due" and silently
+  // stops every schedule forever.
+  d.exec('begin immediate');
+  try {
+    const claimed = claimWithin(d, at);
+    d.exec('commit');
+    return claimed;
+  } catch (err) {
+    try { d.exec('rollback'); } catch (_) { /* already rolled back */ }
+    throw err;
   }
-  return due;
+}
+
+function claimWithin(d, at) {
+  const due = d.prepare('select * from schedules where enabled = 1 and next_run <= ?').all(at);
+  const claimed = [];
+  for (const s of due) {
+    // COMPARE-AND-SWAP, not a bare update. The read above and this write are two
+    // statements, so between them another process can claim the same slot — and
+    // "only the Organizer opens this file" is not a property anything enforces:
+    // try-agency.sh defaults to the same MILO_HOME, so the documented way to try
+    // the system IS a second writer. Requiring next_run to still hold the value
+    // we read means the loser's update matches no row and it does not run the
+    // job. Losing a claim is free; running it twice sends a second email.
+    const res = d.prepare(`
+      update schedules set next_run = ?, last_run = ?, runs = runs + 1
+      where id = ? and next_run = ? and enabled = 1
+    `).run(at + s.every_ms, at, s.id, s.next_run);
+    if (res.changes > 0) claimed.push(s);
+  }
+  return claimed;
 }
 const finishSchedule = (id, result) => open()
   .prepare('update schedules set last_result = ? where id = ?').run(String(result || '').slice(0, 2000), Number(id));

@@ -25,3 +25,21 @@
   assert the precondition the test depends on.
 - A `const` declared in one classic <script> block IS visible to another; the
   memory map can use `esc` from app.html.
+- **Never `git add -A` here while a subagent is working.** It swept an in-flight
+  story into an unrelated commit tonight — the same trap logged for
+  ~/dev/realtor-saas. Stage explicit paths. (Nothing was lost; the commit was
+  split, since it was the unpushed tip.)
+- The characters live at ~/.milo/agents/<slug>/character.md — outside the repo,
+  so they are NOT captured by any commit. They are user data, and a fresh clone
+  falls back to the generic default.
+- **Counting failures with `grep -c '✖ '` is wrong** — node's test runner prints
+  each failure twice (inline, then again under "failing tests:"), so it roughly
+  doubles the number. Two commit messages tonight claimed 7 and 5 failing tests
+  where the real numbers were 3 and 2. Read `ℹ fail N` instead.
+- **`busy_timeout` does not cover everything.** In WAL mode a deferred read→write
+  upgrade returns SQLITE_BUSY immediately without calling the busy handler, and
+  `pragma journal_mode = wal` does the same. So: BEGIN IMMEDIATE for the claim,
+  and a retry loop around the idempotent schema exec. Symptom was a ~1-in-6
+  "database is locked" when two processes started at once.
+- `console.log(someNumber)` in a child process comes back wrapped in ANSI colour
+  codes — string comparisons against it never match. Use String().

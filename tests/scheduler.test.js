@@ -128,3 +128,36 @@ test('the runner never starts a second copy of a job still running', async () =>
   assert.equal(starts, 1, 'the second tick must not start it again');
   assert.equal(saved, sched.runJob);
 });
+
+test('two processes racing for one slot: it fires once, and the loser does not throw', async () => {
+  // The claim is "at most once". Inside one process that is trivially true, so
+  // testing it there proves nothing about the case that matters. try-agency.sh
+  // defaults to the same MILO_HOME as a running Organizer, so two writers is the
+  // documented way to try this system, not an exotic scenario.
+  const { execFileSync } = require('node:child_process');
+  const raceDb = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'milo-race-')), 'r.db');
+  const dbPath = require.resolve('../src/bus/db');
+  const seed = `require(${JSON.stringify(dbPath)}).createSchedule({agent:'scout',title:'digest',everyMs:3600000,firstRunAt:1000})`;
+  execFileSync(process.execPath, ['-e', seed], { env: { ...process.env, MILO_DB: raceDb } });
+
+  const worker = `try{console.log(JSON.stringify(require(${JSON.stringify(dbPath)}).claimDueSchedules(5000).map(s=>s.id)))}catch(e){console.log('THREW:'+e.message)}`;
+  const run = () => new Promise((resolve) => {
+    require('node:child_process').execFile(process.execPath, ['-e', worker],
+      { env: { ...process.env, MILO_DB: raceDb } },
+      (err, stdout) => resolve(String(stdout).trim()));
+  });
+  const [a, b] = await Promise.all([run(), run()]);
+
+  assert.ok(!a.includes('THREW') && !b.includes('THREW'),
+    `losing a claim must not throw — a thrown lock is caught by the runner as "nothing due", which stops every schedule forever: ${a} / ${b}`);
+  const claimedTotal = JSON.parse(a).length + JSON.parse(b).length;
+  assert.equal(claimedTotal, 1, 'exactly one process may claim the slot');
+
+  const runs = execFileSync(process.execPath,
+    // String(): console.log of a NUMBER goes through util.inspect and comes back
+    // wrapped in ANSI colour codes, which no string comparison will ever match.
+    ['-e', `console.log(String(require(${JSON.stringify(dbPath)}).listSchedules()[0].runs))`],
+    { env: { ...process.env, MILO_DB: raceDb }, encoding: 'utf8' }).trim();
+  assert.equal(runs, '1', `the slot advanced exactly once (got ${JSON.stringify(runs)}; claims were ${a} / ${b})`);
+  fs.rmSync(path.dirname(raceDb), { recursive: true, force: true });
+});
