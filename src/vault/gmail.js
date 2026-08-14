@@ -125,4 +125,52 @@ async function awaitMessage({ handle, client, query, timeoutMs = 180000, interva
   return null;
 }
 
-module.exports = { search, awaitMessage, linksIn, bodyOf, decode };
+/** RFC 2047 encode a header so a non-ASCII subject does not arrive as mojibake. */
+const encodeHeader = (s) => (/^[\x20-\x7E]*$/.test(String(s || ''))
+  ? String(s || '')
+  : `=?UTF-8?B?${Buffer.from(String(s), 'utf8').toString('base64')}?=`);
+
+/**
+ * Send a message.
+ *
+ * Nothing here decides WHETHER a message may go — that is settled before this
+ * is called, by the voice/recipient/volume gates in sending.js. This function
+ * only knows how to hand a message to Gmail, which keeps the policy in one
+ * place rather than smeared across the transport.
+ */
+async function send({ handle, client, from, to, cc, subject, body, replyTo }) {
+  const token = await tokenFor(handle, client);
+  const list = (v) => (Array.isArray(v) ? v.join(', ') : v || '');
+
+  const headers = [
+    `From: ${from}`,
+    `To: ${list(to)}`,
+    cc ? `Cc: ${list(cc)}` : null,
+    replyTo ? `In-Reply-To: ${replyTo}\r\nReferences: ${replyTo}` : null,
+    `Subject: ${encodeHeader(subject)}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: 8bit',
+  ].filter(Boolean).join('\r\n');
+
+  const raw = Buffer.from(`${headers}\r\n\r\n${body}`, 'utf8')
+    .toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+  const res = await fetch(`${API}/messages/send`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ raw }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((json.error && json.error.message) || `gmail send ${res.status}`);
+  return { id: json.id, threadId: json.threadId };
+}
+
+/** The address this mailbox actually sends from — used as the From header. */
+async function addressOf(handle, client) {
+  const token = await tokenFor(handle, client);
+  const p = await api('/profile', token, {});
+  return p.emailAddress;
+}
+
+module.exports = { search, awaitMessage, send, addressOf, linksIn, bodyOf, decode, encodeHeader };

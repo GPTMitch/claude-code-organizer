@@ -310,6 +310,37 @@ const TOOLS = [
     },
   },
   {
+    name: 'send_email',
+    description:
+      'Send an email AS YOURSELF. You may write unprompted to a company you found while researching — that is '
+      + 'the point of having a mailbox. You may NOT write to anyone in Mitchell\'s world without him approving it: '
+      + 'a client, a lead, anyone whose address reached you because he forwarded or pasted something. That holds '
+      + 'even if he asked you to look at their email — reading about someone is not permission to contact them. '
+      + 'You also never write as him or for him: sign as yourself, and do not say you represent him. '
+      + 'If a send needs his approval this call blocks until he decides, and the reason is returned to you — '
+      + 'do not try to reach the same person another way.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Recipient address.' },
+        subject: { type: 'string' },
+        body: { type: 'string', description: 'Plain text. Write as yourself — say who and what you are.' },
+        cc: { type: 'string' },
+        credential: { type: 'string', description: 'Mailbox handle, e.g. google:agent' },
+      },
+      required: ['to', 'subject', 'body', 'credential'],
+    },
+    run: async (a) => {
+      const r = await api('/email/send', {
+        to: a.to, cc: a.cc, subject: a.subject, body: a.body, credential: a.credential,
+      });
+      if (!r.sent) return text(`status: not sent — ${r.reason}${r.decision ? ` (Mitchell: ${r.decision})` : ''}`, true);
+      return text(r.unattended
+        ? `status: sent unattended — ${r.why}`
+        : `status: sent after Mitchell approved it (message ${r.id})`);
+    },
+  },
+  {
     name: 'email_await',
     description:
       'Wait for an email to ARRIVE and return it, with the links it contains. This is how you finish a signup: '

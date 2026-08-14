@@ -19,6 +19,8 @@ const { createBroker } = require('../vault/broker');
 const keychain = require('../vault/keychain');
 const cdp = require('../browser/cdp');
 const gmail = require('../vault/gmail');
+const addr = require('../vault/addresses');
+const { maySendNow } = require('../vault/sending');
 const fs = require('fs');
 const path = require('path');
 
@@ -52,6 +54,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
   }
 
   const broker = createBroker({ db, registry, notify });
+  const ledger = addr.createLedger(db);
 
   // --- helpers --------------------------------------------------------------
 
@@ -103,7 +106,16 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
     const page = await pageFor(agent);
     switch (verb) {
       case 'open':       return cdp.navigate(page, body.url);
-      case 'snapshot':   return cdp.snapshot(page);
+      case 'snapshot': {
+        const snap = await cdp.snapshot(page);
+        // Harvest at the moment of reading. This is what gives a research
+        // contact its provenance without the agent having to claim anything.
+        try {
+          const found = addr.extract(`${snap.text || ''} ${JSON.stringify(snap.elements || [])}`);
+          if (found.length) ledger.recordAll(found, 'discovered', snap.url);
+        } catch (_) { /* harvesting must never break browsing */ }
+        return snap;
+      }
       case 'screenshot': return { png: await cdp.screenshot(page) };
       case 'click':      return cdp.click(page, body.ref);
       case 'type':       return cdp.type(page, body.ref, body.value, { submit: !!body.submit });
@@ -139,7 +151,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email)(\/|$)/.test(p)) return false;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses)(\/|$)/.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -310,6 +322,75 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
         }
       }
 
+      // --- sending ----------------------------------------------------------
+      //
+      // The whole autonomy rule lands here. maySendNow answers "may this go
+      // now"; if not, it queues WITH THE REASON and the send happens only after
+      // Mitchell approves. Either way the message itself is identical — what
+      // differs is whether a human had to look at it.
+      if (POST && p === '/email/send') {
+        const agent = registry.loadAgent(body.agent);
+        if (!agent) return json(res, 400, { error: 'unknown agent' });
+        const client = googleClient();
+        if (!client) return json(res, 400, { error: 'no Google client configured' });
+
+        const draft = {
+          to: body.to, cc: body.cc, subject: body.subject || '',
+          body: body.body || '', from: agent.email || '',
+        };
+
+        const verdict = maySendNow({ db, ledger, agent: agent.slug, draft });
+
+        if (!verdict.allowed) {
+          // Not a refusal — a referral. The message still goes if he says so.
+          const decision = broker.request({
+            agent: agent.slug, action: 'email.send', credential: body.credential,
+            detail: { ...draft, blockedBy: verdict.gate, why: verdict.reason },
+            sessionId: body.sessionId,
+          });
+          if (decision.outcome === 'denied') return json(res, 403, { error: decision.reason });
+          if (decision.outcome === 'pending') {
+            const row = await broker.awaitDecision(decision.approvalId);
+            broadcast({ t: 'approvals_changed' });
+            if (!row || row.status !== 'approved') {
+              return json(res, 200, { sent: false, reason: verdict.reason, gate: verdict.gate, decision: row && row.status });
+            }
+          }
+        } else {
+          // Unattended, but never invisible: the audit row is what the daily
+          // cap counts and what he reviews afterwards.
+          db.appendAudit({
+            agent: agent.slug, credential: body.credential, action: 'email.send',
+            outcome: 'allowed', detail: { to: draft.to, subject: draft.subject, why: verdict.reason },
+          });
+        }
+
+        try {
+          const from = agent.email || await broker.withSecret(agent.slug, body.credential, () => gmail.addressOf(body.credential, client));
+          const sent = await broker.withSecret(agent.slug, body.credential, () => (
+            gmail.send({ handle: body.credential, client, ...draft, from })
+          ));
+          postEvent({
+            channel: 'dispatch', author: agent.slug, kind: 'email_sent',
+            body: { to: draft.to, subject: draft.subject, unattended: verdict.allowed, why: verdict.reason },
+          });
+          return json(res, 200, { sent: true, id: sent.id, unattended: verdict.allowed, why: verdict.reason });
+        } catch (err) {
+          return json(res, 500, { error: String(err.message || err) });
+        }
+      }
+
+      // Provenance, recorded by whoever saw the address first. The agent is
+      // never asked to declare where an address came from — it is written down
+      // at the moment it arrives, which is what makes the rule unfoolable.
+      if (POST && p === '/addresses/record') {
+        const origin = body.origin === 'mitchell' ? 'mitchell' : body.origin === 'blocked' ? 'blocked' : 'discovered';
+        const found = addr.extract(body.text || '').concat(body.addresses || []);
+        return json(res, 200, { recorded: ledger.recordAll(found, origin, body.source) });
+      }
+
+      if (GET && p === '/addresses') return json(res, 200, { addresses: ledger.list(q('origin')) });
+
       // --- email ------------------------------------------------------------
       //
       // Reading is a read, so it runs. The access token is minted inside the
@@ -336,6 +417,17 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
               ? gmail.awaitMessage({ handle: body.credential, client, query: body.query, timeoutMs: Number(body.timeoutMs) || 180000 })
               : gmail.search({ handle: body.credential, client, query: body.query, limit: Number(body.limit) || 5 })
           ));
+          // If MITCHELL sent or forwarded it, everyone named inside is his
+          // relationship — that is his own stated rule, applied at the moment
+          // the mail is read. Mail from anyone else (a signup confirmation,
+          // say) must NOT have that effect, or the agent could never write to
+          // a company that had replied to it.
+          for (const m of [].concat(result || [])) {
+            if (!m || !addr.isOwner(m.from)) continue;
+            const inside = addr.extract(`${m.from} ${m.subject} ${m.text || m.snippet || ''}`)
+              .filter((a) => !addr.isOwner(a));
+            if (inside.length) ledger.recordAll(inside, 'mitchell', 'forwarded by Mitchell');
+          }
           return json(res, 200, { result });
         } catch (err) {
           return json(res, 500, { error: String(err.message || err) });

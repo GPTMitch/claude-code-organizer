@@ -49,7 +49,15 @@ case "${1:-start}" in
   stop)
     # Ask the server to shut down properly: it closes agent Chromes so a login
     # you performed by hand is flushed to disk rather than lost.
-    if running; then kill -TERM "$(lsof -ti tcp:$PORT | head -1)"; sleep 3; fi
+    if running; then
+      kill -TERM "$(lsof -ti tcp:$PORT | head -1)"
+      # WAIT for the port to actually free. Shutdown now closes agent browsers
+      # first, so it takes a few seconds — and a `stop` that returns early means
+      # the next `start` sees the old process still listening, says "already
+      # running", and quietly serves stale code. That cost a confusing 404.
+      for _ in $(seq 1 40); do running || break; sleep 0.25; done
+      running && kill -9 "$(lsof -ti tcp:$PORT | head -1)" 2>/dev/null
+    fi
     pkill -f "user-data-dir=.*\.milo/agents" 2>/dev/null
     running && note "still up on $PORT" || note "stopped."
     ;;
