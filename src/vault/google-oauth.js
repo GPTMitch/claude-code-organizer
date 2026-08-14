@@ -76,7 +76,14 @@ const SCOPES = [
   'https://www.googleapis.com/auth/directory.readonly',
 
   // research and publishing surfaces
-  'https://www.googleapis.com/auth/photoslibrary.readonly',
+  // NOT photoslibrary.readonly. Google removed that scope on 31 March 2025 —
+  // and it still appears on the consent screen and is still granted, so the
+  // token looks correct and every call returns 403 PERMISSION_DENIED with
+  // "insufficient authentication scopes". A granted scope is not a working one.
+  // What survives is app-created data only; browsing his library needs the
+  // Picker API and a human choosing the photos, which is the right shape anyway.
+  'https://www.googleapis.com/auth/photoslibrary.appendonly',
+  'https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata',
   'https://www.googleapis.com/auth/youtube.readonly',
   'https://www.googleapis.com/auth/blogger',
   'https://www.googleapis.com/auth/books',
