@@ -20,6 +20,28 @@ const { execFileSync } = require('child_process');
 
 const MCP_SERVER = path.join(__dirname, '..', 'mcp', 'server.js');
 
+/**
+ * The agency tools an agent tile may call without the CLI asking first.
+ *
+ * Listed explicitly rather than wildcarded, so what an agent can reach without
+ * a prompt is readable in one place.
+ *
+ * This does NOT weaken the credential model, and the distinction matters:
+ * Claude Code's prompt asks "may you call the broker?", not "may you send this
+ * email?". The broker still classifies the action and still stops every write
+ * for Mitchell. Leaving the CLI prompt in place would mean an agent blocks on
+ * its own plumbing — which is exactly what happened: a worker called
+ * task_claim, hit "Do you want to proceed?", and sat there while its task
+ * stayed open and the whole coordination loop looked broken.
+ */
+const AGENCY_TOOLS = [
+  'bus_post', 'bus_read',
+  'task_create', 'task_list', 'task_claim', 'task_complete',
+  'list_agents', 'spawn_agent',
+  'ask_human', 'secret_use', 'whoami',
+  'browser_open', 'browser_snapshot', 'browser_click', 'browser_type',
+].map((t) => `mcp__milo-agency__${t}`);
+
 // Deliberately low. Raising it is a decision about this machine, not a default.
 const MAX_AGENT_SESSIONS = Number(process.env.MILO_MAX_AGENTS || 3);
 const MIN_AVAILABLE_BYTES = Number(process.env.MILO_MIN_FREE_MB || 768) * 1024 * 1024;
@@ -161,10 +183,29 @@ function systemPromptFor(agent) {
 }
 
 /**
+ * The opening instruction for a worker spawned onto a specific task.
+ *
+ * Passed as the CLI's positional prompt at launch — NOT typed into the running
+ * TUI. Driving the terminal was three separate bugs waiting to happen: a fresh
+ * workspace stops on the trust dialog and swallows the text; a single write
+ * ending in \r is treated as a paste, so the instruction sits unsubmitted; and
+ * anything timing-based races the CLI's boot. Handing the prompt to the process
+ * at exec time has none of those failure modes.
+ */
+function taskPromptFor(taskId) {
+  return `Your task is #${taskId}. Start by calling task_claim with task_id ${taskId}. `
+    + 'That returns the brief — it is the only description of the work you will get, '
+    + 'so read it carefully. Do the work, posting anything the other agents need to '
+    + '#dispatch as you go, then call task_complete with the result. If you cannot '
+    + 'finish, report it as failed with what blocked you rather than leaving it open.';
+}
+
+/**
  * Build the spawn arguments and environment for an agent-backed session.
+ * @param {object} opts.taskId  when set, the worker launches already working on it
  * @returns {{args: string[], env: object, cwd: string, warnings: string[]}}
  */
-function buildAgentLaunch(agent, { cliKey, busUrl, tileId }) {
+function buildAgentLaunch(agent, { cliKey, busUrl, tileId, taskId }) {
   const warnings = [];
   const mcpConfig = writeMcpConfig(agent, busUrl);
   fs.mkdirSync(agent.workspace, { recursive: true });
@@ -188,12 +229,30 @@ function buildAgentLaunch(agent, { cliKey, busUrl, tileId }) {
     // credentials and a logged-in browser is a wider gate than a plain one,
     // so skipping has to be asked for per agent, in one visible place.
     args.push('--permission-mode', agent.permissionMode === 'skip' ? 'bypassPermissions' : 'acceptEdits');
+    // acceptEdits still prompts before MCP calls, so without this an agent
+    // blocks on its own tooling. The broker remains the real gate.
+    args.push('--allowedTools', AGENCY_TOOLS.join(','));
     let prompt = systemPromptFor(agent);
     if (agent.prompt) {
       try { prompt += '\n\n' + fs.readFileSync(agent.prompt, 'utf8'); }
       catch (_) { warnings.push(`prompt file ${agent.prompt} could not be read — using the base prompt only`); }
     }
     args.push('--append-system-prompt', prompt);
+
+    // A worker spawned ONTO a task runs non-interactively. That is not a
+    // shortcut, it is what the thing actually is: its contract is "do this task
+    // and report", not "be a chat session". It also removes the two dialogs
+    // that stop an unattended tile dead — the workspace trust prompt (skipped
+    // in non-interactive mode, per `claude --help`) and per-tool permission
+    // prompts. Output still streams into the tile, so the wall shows the work.
+    //
+    // An agent started by hand from the wall has no taskId and stays
+    // interactive, because there a human IS the point.
+    if (taskId) {
+      // --verbose streams the turns as readable text. stream-json would fill
+      // the tile with JSON, and the tile exists for a human to glance at.
+      args.push('--print', '--verbose', taskPromptFor(taskId));
+    }
   } else {
     // Codex and goose read MCP config from their own config files rather than a
     // flag, so an agent on those CLIs still gets its identity and workspace but

@@ -110,6 +110,53 @@ test('the launch carries the model, the MCP config and the workspace', () => {
   assert.ok(fs.existsSync(server.args[0]), 'the MCP server path actually exists');
 });
 
+// ---------------------------------------------------------------------------
+// Spawning a worker ONTO a task. Every one of these encodes a failure that was
+// observed for real: the worker started, looked healthy on the wall, and the
+// task sat `open` because something stopped it before it could act.
+// ---------------------------------------------------------------------------
+
+test('a worker spawned onto a task runs as a job, not a chat session', () => {
+  const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1', taskId: 7 });
+  // Non-interactive: this is what skips the workspace trust dialog, which
+  // otherwise stops the tile on a menu and swallows its first instruction.
+  assert.ok(args.includes('--print'), 'must run non-interactively');
+  assert.equal(args[args.length - 1].includes('#7'), true, 'the task prompt is the positional argument');
+});
+
+test('the task instruction is passed at exec, never typed into the terminal', () => {
+  const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1', taskId: 7 });
+  const prompt = args[args.length - 1];
+  assert.match(prompt, /task_claim/, 'tells it to claim');
+  assert.match(prompt, /task_complete/, 'tells it to report');
+  assert.match(prompt, /failed/, 'and to report failure rather than going silent');
+});
+
+test('an agent started by hand stays interactive', () => {
+  // No task means a human is driving; print mode would make the tile unusable.
+  const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1' });
+  assert.ok(!args.includes('--print'));
+});
+
+test('the agency tools are pre-allowed so a worker cannot block on its own plumbing', () => {
+  // Observed: a worker called task_claim and stopped on "Do you want to
+  // proceed?" while its task stayed open. acceptEdits does not cover MCP calls.
+  const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1', taskId: 7 });
+  const allowed = args[args.indexOf('--allowedTools') + 1];
+  for (const tool of ['task_claim', 'task_complete', 'bus_post', 'secret_use', 'ask_human']) {
+    assert.match(allowed, new RegExp(`mcp__milo-agency__${tool}\\b`), `${tool} must not prompt`);
+  }
+});
+
+test('pre-allowing the broker tool does not pre-allow what the broker gates', () => {
+  // The CLI prompt asks "may you call the broker"; the broker asks "may you
+  // send this email". Only the first is waived — nothing here grants a write.
+  const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1', taskId: 7 });
+  const allowed = args[args.indexOf('--allowedTools') + 1];
+  assert.ok(!/Bash|Write|Edit|WebFetch/.test(allowed), 'only agency tools are waived');
+  assert.ok(allowed.split(',').every((t) => t.startsWith('mcp__milo-agency__')), 'nothing outside the agency server');
+});
+
 test('a CLI without --mcp-config is reported, not silently left unwired', () => {
   const launch = buildAgentLaunch(agentFor(), { cliKey: 'codex', busUrl: 'http://x', tileId: 't1' });
   assert.ok(launch.warnings.length > 0, 'the gap must be surfaced');

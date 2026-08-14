@@ -131,7 +131,7 @@ const newId = () => `s${idCounter++}_${Date.now().toString(36)}`;
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
-function createSession({ name, cwd, args, cli, agent: agentSlug }) {
+function createSession({ name, cwd, args, cli, agent: agentSlug, taskId }) {
   const id = newId();
   const home = os.homedir();
 
@@ -165,7 +165,7 @@ function createSession({ name, cwd, args, cli, agent: agentSlug }) {
   }
 
   if (agent) {
-    launch = buildAgentLaunch(agent, { cliKey: def.key, busUrl: `http://127.0.0.1:${PORT}`, tileId: id });
+    launch = buildAgentLaunch(agent, { cliKey: def.key, busUrl: `http://127.0.0.1:${PORT}`, tileId: id, taskId });
     for (const w of launch.warnings) broadcast({ t: 'spawn_error', message: `${agent.name}: ${w}` });
   }
 
@@ -237,43 +237,6 @@ function createSession({ name, cwd, args, cli, agent: agentSlug }) {
   broadcast({ t: 'created', session: publicSession(session), scrollback: '' });
   saveLayout();
   return session;
-}
-
-/**
- * Tell a freshly spawned worker which task it owns.
- *
- * Without this the loop has a hole that looks like success: the dispatcher
- * creates the task, the worker process really starts, the bus records the
- * spawn — and the task sits `open` forever, because the tile boots to an empty
- * prompt and nobody ever told it what to do. Spawning an agent and assigning it
- * work are two different things.
- *
- * The CLI needs a moment before it will accept input, so wait for it to produce
- * output (it has drawn its prompt) and then settle briefly. Fires at most once.
- */
-function handOffTask(session, taskId) {
-  let sent = false;
-  const deliver = () => {
-    if (sent || session.exited) return;
-    sent = true;
-    session.pty.write(
-      `Your task is #${taskId}. Claim it with task_claim, read the brief it returns, `
-      + `do the work, then report the result with task_complete. `
-      + `Post anything the other agents need to #dispatch as you go.`
-    );
-    // Enter goes in a SEPARATE write. A single burst ending in \r is handled as
-    // a paste by the CLI's input widget, so the newline lands inside the text
-    // box and the instruction sits there unsubmitted — the tile looks like it
-    // received the work and silently never starts it.
-    setTimeout(() => { if (!session.exited) session.pty.write('\r'); }, 600);
-  };
-  const sub = session.pty.onData(() => {
-    if (sub && sub.dispose) sub.dispose();
-    setTimeout(deliver, 2500);
-  });
-  // Backstop: if the CLI prints nothing at all, still hand off rather than
-  // leaving a worker idling next to a task that will never be claimed.
-  setTimeout(deliver, 15000);
 }
 
 // An agent session went idle while still holding a claimed task. Record it on
@@ -967,8 +930,9 @@ const handleAgency = createAgencyRoutes({
   // Spawning is the Organizer's job, not the agency module's — it owns the PTY
   // table and the capacity guard. Passed in so an agent can start a worker.
   spawnAgent: (slug, name, taskId) => {
-    const s = createSession({ agent: slug, name });
-    if (s && taskId) handOffTask(s, taskId);
+    // taskId reaches the CLI as its opening prompt, so the worker starts on the
+    // task instead of booting to an idle tile nobody ever instructs.
+    const s = createSession({ agent: slug, name, taskId });
     return s ? publicSession(s) : null;
   },
 });
