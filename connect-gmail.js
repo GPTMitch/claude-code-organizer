@@ -91,8 +91,15 @@ async function main() {
   say(dim(`Waiting on ${flow.redirect} — this window is listening.`));
   say();
 
+  // Always print the URL, not only when opening fails. The consent screen has to
+  // be completed in whichever window is actually signed in as that account, and
+  // "a tab opened somewhere" is not something you can act on if it landed in the
+  // wrong profile or behind another window.
+  say(dim('If the window that opened is not signed in as that account, use this URL instead:'));
+  say(flow.url);
+  say();
   execFile('/usr/bin/open', [flow.url], (err) => {
-    if (err) { say('Could not open a browser. Paste this in yourself:'); say(); say(flow.url); say(); }
+    if (err) say('Could not open a browser — use the URL above.');
   });
 
   try {
