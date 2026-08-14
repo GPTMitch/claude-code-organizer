@@ -22,6 +22,20 @@ swiftc -O "$HERE/Sources/main.swift" -o "$APP/Contents/MacOS/Milo" \
   -framework AppKit -framework WebKit -framework UserNotifications 2>&1 | grep -v "^$" || true
 [ -x "$APP/Contents/MacOS/Milo" ] || { echo "compile failed"; exit 1; }
 
+echo "==> drawing the icon"
+# Generated at build time rather than checked in, so it cannot drift from the
+# app's palette and anyone can change it by editing thirty lines of Swift.
+if swift "$HERE/make-icon.swift" "$OUT/Milo.iconset" >/dev/null 2>&1 \
+   && iconutil -c icns "$OUT/Milo.iconset" -o "$RES/Milo.icns" 2>/dev/null; then
+  rm -rf "$OUT/Milo.iconset"
+  ICON_KEY='<key>CFBundleIconFile</key><string>Milo</string>'
+else
+  # A missing icon is cosmetic. It must never fail the build — an app that will
+  # not compile because it could not draw a picture is a bad trade.
+  echo "   (icon generation failed — building without one)"
+  ICON_KEY=''
+fi
+
 echo "==> bundling the backend"
 # Copied rather than symlinked so the .app is self-contained and can be moved.
 # node_modules comes along because node-pty is a native module we cannot rebuild
@@ -43,6 +57,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Milo</string>
+  ${ICON_KEY}
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <!-- The backend is on 127.0.0.1, which ATS blocks by default; without this the
