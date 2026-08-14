@@ -115,10 +115,10 @@
         "Layr score >=85 for the workspace",
         "npm test green"
       ],
-      "passes": false,
-      "attempts": 0,
+      "passes": true,
+      "attempts": 1,
       "blocked": false,
-      "notes": ""
+      "notes": "app rebuilt+installed, launches, all 7 routes 200 on 4319; stale-pane race and credential-wipe found by using it"
     }
   ]
 }
