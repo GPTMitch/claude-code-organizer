@@ -118,6 +118,7 @@ function mountMemoryMap(host, graph, opts = {}) {
         <b>${all.length} memories</b>
         <span class="dim">· ${stats.explicit || 0} written links · ${stats.inferred || 0} inferred
         · ${stats.isolated || 0} unconnected</span>
+        <span id="mm-truncated" class="tag" style="display:none;color:var(--amber);border-color:var(--amber)"></span>
       </div>
       <label class="dim" style="font-size:12px">
         <input type="checkbox" id="mm-iso" checked> show unconnected
@@ -127,8 +128,8 @@ function mountMemoryMap(host, graph, opts = {}) {
       ${kinds.map((k) => `<span class="dim"><i style="display:inline-block;width:9px;height:9px;
         border-radius:50%;background:${colorOf(k)};margin-right:5px"></i>${(KIND[k] || {}).label || k}
         ${stats.byKind[k]}</span>`).join('')}
-      <span class="dim" style="margin-left:auto">
-        <b style="color:#e8eef5">—</b> written down &nbsp; <b style="color:#4a545f">┄</b> inferred</span>
+      <span style="margin-left:auto;color:#a8b6c6">
+        <b style="color:#e8eef5">—</b> written down &nbsp; <b style="color:#a8b6c6">┄</b> inferred</span>
     </div>
     <div style="display:flex;gap:14px;align-items:flex-start">
       <div style="flex:1;min-width:0">
@@ -175,6 +176,16 @@ function mountMemoryMap(host, graph, opts = {}) {
 
   function relayout() {
     const nodes = visibleNodes();
+    // Say so when the map is not showing everything. The comment above MAX_RENDER
+    // promised this and nothing did it, so past the cap the header read as if the
+    // whole mind were on screen.
+    const eligible = all.filter((n) => n.at <= cutoff && (showIsolated || n.degree > 0)).length;
+    const trunc = host.querySelector('#mm-truncated');
+    if (trunc) {
+      const hidden = eligible - nodes.length;
+      trunc.style.display = hidden > 0 ? '' : 'none';
+      trunc.textContent = hidden > 0 ? `showing the ${nodes.length} most connected · ${hidden} not drawn` : '';
+    }
     const ids = new Set(nodes.map((n) => n.id));
     const es = edges.filter((e) => ids.has(e.source) && ids.has(e.target));
     const w = canvas.width / (window.devicePixelRatio || 1);
@@ -221,9 +232,15 @@ function mountMemoryMap(host, graph, opts = {}) {
       const explicit = l.kind !== 'relates';
       ctx.beginPath();
       ctx.setLineDash(explicit ? [] : [3, 4]);
+      // Contrast, not taste. "Solid means written down, faint means a guess" is
+      // the map's central honesty claim, and it was drawn at 1.32:1 against the
+      // canvas — effectively invisible in daylight, which makes the distinction
+      // decorative. Both classes now clear 3:1 (WCAG 1.4.11 for meaningful
+      // graphics); they stay distinguishable by DASH and WIDTH, which survive
+      // being legible.
       ctx.strokeStyle = touches ? '#7cc4ff'
-        : explicit ? 'rgba(232,238,245,.34)' : 'rgba(138,151,166,.20)';
-      ctx.lineWidth = touches ? 1.8 : explicit ? 1.15 : 0.85;
+        : explicit ? 'rgba(232,238,245,.85)' : 'rgba(168,182,198,.62)';
+      ctx.lineWidth = touches ? 2.2 : explicit ? 1.6 : 1.1;
       ctx.moveTo(l.a.x, l.a.y);
       ctx.lineTo(l.b.x, l.b.y);
       ctx.stroke();
@@ -233,7 +250,7 @@ function mountMemoryMap(host, graph, opts = {}) {
     for (const n of placed.sim) {
       const r = radius(n);
       const faded = dim(n);
-      ctx.globalAlpha = faded ? 0.22 : 1;
+      ctx.globalAlpha = faded ? 0.5 : 1;   // 0.22 was erasure, not de-emphasis
       ctx.beginPath();
       ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
       ctx.fillStyle = colorOf(n.kind);
@@ -293,10 +310,14 @@ function mountMemoryMap(host, graph, opts = {}) {
   };
   const hit = (p) => {
     if (!placed) return null;
-    let best = null, bestD = 18;
+    // NEAREST wins, and only within its own reach. The previous form kept a
+    // `radius + 6` floor after bestD had shrunk, so a big hub 15px away could
+    // steal a click from a small node 4px away — clicking one dot and getting
+    // another's contents, which reads as "the app is broken".
+    let best = null, bestD = Infinity;
     for (const n of placed.sim) {
       const d = Math.hypot(n.x - p.x, n.y - p.y);
-      if (d < Math.max(bestD, radius(n) + 6)) { best = n; bestD = d; }
+      if (d <= radius(n) + 8 && d < bestD) { best = n; bestD = d; }
     }
     return best;
   };
@@ -330,6 +351,11 @@ function mountMemoryMap(host, graph, opts = {}) {
     showDetail(selected);
   };
 
+  // The label follows the drag immediately; the expensive relayout waits for the
+  // drag to settle. Laying out on every input event meant each pixel of travel
+  // queued a synchronous O(n²) pass — at the render cap that is ~2s of frozen UI
+  // per pixel, on the one control Mitchell actually asked for.
+  let timeTimer = null;
   const onTime = () => {
     const f = Number(slider.value) / 1000;
     cutoff = span[0] + (span[1] - span[0]) * f;
@@ -337,7 +363,8 @@ function mountMemoryMap(host, graph, opts = {}) {
     when.textContent = f >= 1
       ? `all ${all.length}, to now`
       : `${n} of ${all.length} · ${new Date(cutoff).toLocaleDateString()}`;
-    relayout();
+    clearTimeout(timeTimer);
+    timeTimer = setTimeout(relayout, 90);
   };
   const onIso = () => { showIsolated = isoBox.checked; relayout(); };
 

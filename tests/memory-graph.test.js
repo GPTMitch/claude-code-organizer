@@ -171,3 +171,81 @@ test('same-title matching is case and whitespace insensitive but not fuzzy', () 
   assert.ok(!g.edges.some((e) => e.kind === 'same' && [e.source, e.target].includes('mem:3')),
     '"Road" is a different string; guessing at near-misses is how a map fills with wrong links');
 });
+
+test('a memory naming another memory by title links to it', () => {
+  // The refusal a person would call obviously wrong. Unigram overlap scored this
+  // 0.10 against a 0.12 threshold: the metric normalises by union, so a short
+  // memory naming a long entity is punished for its other words, and a
+  // three-word proper noun was treated as three unrelated words.
+  const g = build([
+    mem(1, 'Next Level Realty', 'The brokerage on Pass Road.'),
+    mem(2, 'Summer Newman', 'Agent at Next Level Realty. Prefers email.'),
+  ]);
+  assert.ok(linked(g, 'mem:1', 'mem:2'), 'naming a title verbatim must link');
+  assert.equal(g.edges.find((e) => e.kind === 'names').strength, 0.9);
+});
+
+test('naming is verbatim, not fuzzy — a title with an extra word is a different title', () => {
+  // The limit of this rule, stated rather than glossed over. "Next Level Realty
+  // office" is not what the body says, and guessing that it meant the same thing
+  // is how a graph fills with links nobody wrote. Term overlap still gets a vote.
+  const g = build([
+    mem(1, 'Next Level Realty office', 'The brokerage on Pass Road.'),
+    mem(2, 'Summer Newman', 'Agent at Next Level Realty. Prefers email.'),
+  ]);
+  assert.ok(!g.edges.some((e) => e.kind === 'names'));
+});
+
+test('a short or single-word title occurring in a body is NOT treated as a reference', () => {
+  // "Notes" appearing in a sentence is a coincidence; treating it as evidence is
+  // how a graph fills with links nobody meant.
+  const g = build([
+    mem(1, 'Notes', 'a place for things'),
+    mem(2, 'Closing', 'I left some notes about the survey.'),
+  ]);
+  assert.ok(!g.edges.some((e) => e.kind === 'names'));
+});
+
+test('many records sharing one title link as a chain, not a clique', () => {
+  // A nightly research job asks the same question every night. Linking every
+  // pair is quadratic: a year would be 66,000 solid edges rendered as the
+  // strongest evidence class — a black scribble. A chain says the same thing.
+  const rows = [];
+  for (let i = 1; i <= 40; i += 1) rows.push(mem(i, 'Nightly market check', `run ${i}`));
+  const g = build(rows);
+  const same = g.edges.filter((e) => e.kind === 'same');
+  assert.equal(same.length, 39, 'n-1 edges, not n(n-1)/2');
+  for (const n of g.nodes) {
+    const deg = same.filter((e) => e.source === n.id || e.target === n.id).length;
+    assert.ok(deg <= 2, `${n.id} has ${deg} same-edges; a chain gives at most 2`);
+  }
+});
+
+test('rare terms outweigh common ones — plain Jaccard is not good enough', () => {
+  // The stated justification for the IDF weighting, and it needs care to test:
+  // if the common term is common ENOUGH the categorical ubiquity rule zeroes the
+  // pair and the weighting is never consulted — which is how an earlier version
+  // of this test passed with the weighting replaced by 1.
+  //
+  // So "listing" is in exactly half the corpus: common, but under the ubiquity
+  // ceiling. A and B share only that; A and C share "perkinston", which two
+  // memories have. Under plain Jaccard both pairs score 1/3 and are
+  // indistinguishable. Only the weighting separates them.
+  const rows = [
+    mem(1, 'A', 'listing perkinston'),
+    mem(2, 'B', 'listing rooftop'),
+    mem(3, 'C', 'perkinston skylight'),
+    mem(4, 'D', 'listing awning'),
+    mem(5, 'E', 'listing gazebo'),
+  ];
+  for (let i = 6; i <= 10; i += 1) rows.push(mem(i, `Pad${i}`, `filler${i} junk${i}`));
+  const g = build(rows);
+  const strength = (a, b) => {
+    const e = g.edges.find((x) => (x.source === a && x.target === b) || (x.source === b && x.target === a));
+    return e ? e.strength : 0;
+  };
+  assert.ok(strength('mem:1', 'mem:3') > 0, 'the rare-term pair must link at all');
+  assert.ok(strength('mem:1', 'mem:3') > strength('mem:1', 'mem:2'),
+    `the rare shared term must produce the stronger link (rare ${strength('mem:1', 'mem:3')} vs common ${strength('mem:1', 'mem:2')})`);
+});
+

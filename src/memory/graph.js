@@ -14,9 +14,9 @@
 //      the same convention Mitchell already uses in his own MEMORY.md — a
 //      notation he has been writing by hand for two years is a better bet than
 //      one I invent tonight.
-//   2. Co-occurrence — two memories produced by the same piece of work (the
-//      same research job, the same conversation). Weak but honest: they really
-//      did arrive together.
+//   2. One memory naming another's title verbatim in its body. Strong, and it
+//      catches the case unigram overlap gets wrong: a proper noun is one thing,
+//      not three words that happen to co-occur.
 //   3. Term overlap on SALIENT words. The weakest, and the one that turns a
 //      graph into a hairball if you let it, so it is thresholded and capped.
 //
@@ -254,9 +254,14 @@ function build(src = {}) {
   }
   for (const group of sameTitle.values()) {
     if (group.length < 2) continue;
-    for (let i = 0; i < group.length; i += 1) {
-      for (let j = i + 1; j < group.length; j += 1) link(group[i].id, group[j].id, 'same', 1);
-    }
+    // A CHAIN, not a clique. Linking every pair is quadratic in the group, and
+    // research questions have no uniqueness constraint — a nightly job asking
+    // the same question for a year would produce 66,000 solid strength-1 edges
+    // and render as a black scribble presented as the strongest evidence class.
+    // A chain says exactly the same thing (they are all one subject, reachable
+    // from each other) in n-1 edges instead of n²/2.
+    const ordered = [...group].sort((a, b) => a.at - b.at);
+    for (let i = 1; i < ordered.length; i += 1) link(ordered[i - 1].id, ordered[i].id, 'same', 1);
   }
 
   // 1b. Explicit [[refs]] — hardest evidence, so they are laid early and can
@@ -271,13 +276,24 @@ function build(src = {}) {
     }
   }
 
-  // 2. Co-occurrence — same origin work.
-  const byOrigin = new Map();
-  for (const n of nodes) {
-    if (!n.origin || n.kind === 'lesson') continue;
-    const key = `${n.kind}:${n.origin}`;
-    if (!byOrigin.has(key)) byOrigin.set(key, []);
-    byOrigin.get(key).push(n);
+  // 2. A node's TITLE appearing verbatim in another node's body.
+  //
+  // Much stronger evidence than unigram overlap, and it fixes a refusal a person
+  // would call obviously wrong: a memory titled "Next Level Realty office" and
+  // one whose body reads "Agent at Next Level Realty" scored 0.10 against a 0.12
+  // threshold and did not link, because the metric normalises by union — a short
+  // memory naming a long entity is punished for its other words — and because
+  // three words of a proper noun were treated as three unrelated unigrams.
+  //
+  // Only titles long enough to be distinctive count: "Notes" occurring in a body
+  // is a coincidence, "Beaver Dam Rd" is not.
+  for (const target of nodes) {
+    const t = norm(target.title);
+    if (t.length < 8 || t.split(/\s+/).length < 2) continue;
+    for (const n of nodes) {
+      if (n.id === target.id) continue;
+      if (norm(n.body).includes(t)) link(n.id, target.id, 'names', 0.9);
+    }
   }
 
   // 3. Inferred relation on salient overlap.
@@ -317,7 +333,7 @@ function build(src = {}) {
     stats: {
       nodes: nodes.length,
       edges: edges.length,
-      explicit: edges.filter((e) => e.kind === 'refers' || e.kind === 'same').length,
+      explicit: edges.filter((e) => e.kind === 'refers' || e.kind === 'same' || e.kind === 'names').length,
       inferred: edges.filter((e) => e.kind === 'relates').length,
       isolated: nodes.filter((n) => !n.degree).length,
       byKind: nodes.reduce((acc, n) => { acc[n.kind] = (acc[n.kind] || 0) + 1; return acc; }, {}),
