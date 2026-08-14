@@ -50,8 +50,15 @@ function layout(nodes, edges, w, h) {
     .map((e) => ({ ...e, a: byId.get(e.source), b: byId.get(e.target) }))
     .filter((l) => l.a && l.b);
 
-  const REPULSION = 4200;
-  const SPRING = 0.014;
+  // Repulsion scales with the room each node actually has. A fixed constant
+  // packs a small graph into the middle of a large canvas — which is what made
+  // eleven memories look like a knot with the labels on top of each other —
+  // and lets a large one fly apart. Tie it to area-per-node instead.
+  const REPULSION = Math.max(2600, Math.min(26000, (w * h) / Math.max(4, nodes.length) * 0.09));
+  // How long a link wants to be. Labels are drawn beside their node, so the rest
+  // length has to leave room for text, not just for the dots.
+  const REST = Math.max(90, Math.min(190, Math.sqrt((w * h) / Math.max(6, nodes.length)) * 0.75));
+  const SPRING = 0.05;
   const DAMP = 0.85;
 
   for (let step = 0; step < 300; step += 1) {
@@ -69,11 +76,17 @@ function layout(nodes, edges, w, h) {
       }
     }
     for (const l of links) {
-      // A stronger link pulls harder, so the layout itself encodes confidence.
-      const k = SPRING * (l.kind !== 'relates' ? 1.8 : 0.6 + l.strength);
+      // A spring with a REST LENGTH, not a pull proportional to distance.
+      // Proportional attraction has no equilibrium — connected nodes keep
+      // pulling until they sit on top of each other, which is why the cluster
+      // collapsed into a knot while the unconnected nodes had the whole canvas.
+      // Now a link relaxes at REST and pushes back if it gets shorter than that.
+      const k = SPRING * (l.kind !== 'relates' ? 1.5 : 0.5 + l.strength);
       const dx = l.b.x - l.a.x, dy = l.b.y - l.a.y;
-      l.a.vx += dx * k; l.a.vy += dy * k;
-      l.b.vx -= dx * k; l.b.vy -= dy * k;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const pull = (d - REST) * k / d;
+      l.a.vx += dx * pull; l.a.vy += dy * pull;
+      l.b.vx -= dx * pull; l.b.vy -= dy * pull;
     }
     for (const n of sim) {
       n.vx += (w / 2 - n.x) * 0.0016;
@@ -131,8 +144,22 @@ function mountMemoryMap(host, graph, opts = {}) {
       <span style="margin-left:auto;color:#a8b6c6">
         <b style="color:#e8eef5">—</b> written down &nbsp; <b style="color:#a8b6c6">┄</b> inferred</span>
     </div>
-    <div style="display:flex;gap:14px;align-items:flex-start">
-      <div style="flex:1;min-width:0">
+    <style>
+      /* The detail panel WRAPS below the map rather than taking a fixed column.
+         At a 1080px window the fixed 270px column left the canvas too narrow to
+         read — labels clipped and the cluster bunched up. Flex-basis lets both
+         sit side by side when there is room and stack when there is not, which
+         is decided by the pane's own width, not the viewport's. */
+      .mm-layout { display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap; }
+      /* 640, not 440. At 440 the panel still fitted beside the map in a 1080px
+         window and the map got ~465px — enough to render, not enough to read.
+         The map is the thing; the panel goes underneath as soon as keeping it
+         alongside would cost the map its width. */
+      .mm-main   { flex:1 1 640px; min-width:0; }
+      .mm-side   { flex:1 1 260px; min-width:260px; }
+    </style>
+    <div class="mm-layout">
+      <div class="mm-main">
         <canvas id="mm-canvas" tabindex="0" role="img"
           aria-label="Network map of ${all.length} memories and ${edges.length} links.
           Use arrow keys to move between memories."
@@ -145,7 +172,7 @@ function mountMemoryMap(host, graph, opts = {}) {
           <span id="mm-when" class="dim" style="font-size:12px;min-width:132px;text-align:right"></span>
         </div>
       </div>
-      <div id="mm-detail" style="width:270px;flex:none"></div>
+      <div id="mm-detail" class="mm-side"></div>
     </div>`;
 
   const canvas = host.querySelector('#mm-canvas');
@@ -218,6 +245,7 @@ function mountMemoryMap(host, graph, opts = {}) {
       return;
     }
 
+    const labelBoxes = [];        // reset every frame; labels must not stack up
     const near = new Set();
     if (selected) {
       for (const l of placed.links) {
@@ -269,7 +297,24 @@ function mountMemoryMap(host, graph, opts = {}) {
         ctx.fillStyle = '#c6d2de';
         ctx.font = '11px system-ui,sans-serif';
         const t = n.title.length > 26 ? `${n.title.slice(0, 25)}…` : n.title;
-        ctx.fillText(t, n.x + r + 4, n.y + 3.5);
+        // Flip to the left when the label would run past the edge. A clipped
+        // label is worse than an offset one: it reads as a different, shorter
+        // memory rather than as a rendering limit.
+        const tw = ctx.measureText(t).width;
+        const right = n.x + r + 4;
+        const lx = right + tw > w - 6 ? Math.max(4, n.x - r - 4 - tw) : right;
+        const ly = n.y + 3.5;
+        // Two labels on top of each other are unreadable AND misleading — the
+        // overlap reads as one long title. The selected and hovered nodes always
+        // win; anything else steps aside.
+        const box = { x: lx - 2, y: ly - 10, w: tw + 4, h: 13 };
+        const clash = labelBoxes.some((b) => box.x < b.x + b.w && box.x + box.w > b.x
+          && box.y < b.y + b.h && box.y + box.h > b.y);
+        const mustShow = n.id === selected || n.id === hover;
+        if (!clash || mustShow) {
+          labelBoxes.push(box);
+          ctx.fillText(t, lx, ly);
+        }
       }
       ctx.globalAlpha = 1;
     }
