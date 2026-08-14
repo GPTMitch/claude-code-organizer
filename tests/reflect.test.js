@@ -24,10 +24,22 @@ test.after(() => { db.close(); fs.rmSync(TMP, { recursive: true, force: true });
 test('the reflection prompt tells the agent to return nothing when nothing is durable', () => {
   const p = reflect.promptFor({ userText: 'hi', replyText: 'hello', agentName: 'Scout' });
   assert.match(p, /NOTHING/, 'there is an explicit way to say "keep nothing"');
-  assert.match(p, /unsure whether a fact is durable, answer NOTHING/i, 'uncertainty resolves to keeping nothing');
+  // The tiebreaker used to be "if unsure, answer NOTHING". Measured, that
+  // collapsed the reviewer onto NOTHING for every input; STATED-vs-INFERRED
+  // splits the classes correctly and is what the prompt says now.
+  assert.match(p, /did he STATE it, or did you infer it/i, 'uncertainty resolves on stated vs inferred');
+  assert.match(p, /you worked it out from context[\s\S]{0,120}NOTHING/i, 'an inference still resolves to nothing');
   assert.match(p, /keep nothing/i, 'the default is stated, not implied');
   assert.match(p, /still be true next month/i, 'there is one decisive test, not a vibe');
-  assert.match(p, /Answer: NOTHING/, 'a worked example ends in keeping nothing');
+  assert.match(p, /Answer: NOTHING/, 'at least one worked example keeps nothing');
+  // Deliberation is load-bearing, not decoration. Forbidding it ("answer with
+  // exactly one of these, no explanation") made the reviewer answer NOTHING to
+  // every input including a near-copy of its own keep-example — 0 of 9 caught.
+  // With one sentence of reasoning first: 8 of 9 caught, 0 false positives.
+  assert.match(p, /REASON:/, 'it must be allowed one line of reasoning');
+  assert.match(p, /ANSWER:/, 'and the verdict must be on its own parseable line');
+  assert.doesNotMatch(p, /no preamble, no explanation/i,
+    'forbidding explanation collapses the classifier onto its prior');
   // The two things a lazy reviewer would save, named as forbidden.
   assert.match(p, /summary of the conversation/i);
   assert.match(p, /the user asked about X/i);
