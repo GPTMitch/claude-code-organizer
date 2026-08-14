@@ -67,9 +67,23 @@ function history(slug, limit = 200) {
  * have in a tile, so it can browse, read mail, and send — and the sending rule
  * applies identically, because it lives on the other side of the MCP boundary.
  */
-function say({ slug, message, busUrl }) {
+function say({ slug, message, busUrl, db }) {
   const agent = registry.loadAgent(slug);
   if (!agent) return Promise.reject(new Error(`unknown agent: ${slug}`));
+
+  // The JSONL history is what the chat window renders; the turns table is what
+  // makes an exchange FINDABLE — by this agent, by another one, weeks later,
+  // alongside notes and research. Both, because they answer different
+  // questions, and neither may break a turn: a recording failure that lost the
+  // reply would be a far worse bug than a turn that went unindexed.
+  //
+  // The db handle is passed in rather than required here on purpose. The
+  // Organizer process is the single writer of the SQLite file; a second
+  // connection opened from this module would quietly make that untrue.
+  const record = (role, text) => {
+    try { if (db && typeof db.recordTurn === 'function') db.recordTurn({ agent: slug, surface: 'chat', role, text }); }
+    catch (_) { /* capture is bookkeeping, never a blocker */ }
+  };
 
   const launch = buildAgentLaunch(agent, { cliKey: 'claude', busUrl, tileId: `chat_${slug}` });
   const existing = threadId(slug);
@@ -88,6 +102,7 @@ function say({ slug, message, busUrl }) {
   ];
 
   appendHistory(slug, { role: 'user', text: message });
+  record('user', message);
 
   return new Promise((resolve, reject) => {
     execFile(CLAUDE, args, {
@@ -108,6 +123,7 @@ function say({ slug, message, busUrl }) {
 
       const reply = out.result || '';
       appendHistory(slug, { role: 'agent', text: reply, cost: out.total_cost_usd, ms: out.duration_ms });
+      record('agent', reply);
       resolve({
         reply,
         threadId: out.session_id || id,

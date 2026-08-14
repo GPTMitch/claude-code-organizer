@@ -28,11 +28,14 @@ const keychain = require('../vault/keychain');
 const cdp = require('../browser/cdp');
 const gmail = require('../vault/gmail');
 const addr = require('../vault/addresses');
+const skills = require('../agents/skills');
+const scheduler = require('./scheduler');
 const { maySendNow } = require('../vault/sending');
 const personality = require('../agents/personality');
 const memgraph = require('../memory/graph');
 const chat = require('./chat');
 const research = require('./research');
+const reflect = require('./reflect');
 const calendar = require('../vault/calendar');
 const fs = require('fs');
 const path = require('path');
@@ -69,6 +72,25 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const broker = createBroker({ db, registry, notify });
   const ledger = addr.createLedger(db);
+
+  // Write the shipped skills if the user has none. Two exist so the feature is
+  // usable the moment it arrives rather than being an empty mechanism, and an
+  // edited skill is never overwritten.
+  try { skills.ensureShipped(); } catch (_) { /* skills are content; never fatal */ }
+
+  // Start the runner. Without this the schedules table is a list of intentions:
+  // rows accumulate, next_run passes, and nothing ever fires — while the UI says
+  // the job "will run whether or not you are here". A feature that is only
+  // described is worse than one that is absent.
+  const runner = scheduler.startScheduler(db, {
+    busUrl: `http://127.0.0.1:${PORT_HINT}`,
+    onEvent: (e) => {
+      broadcast({ t: 'schedules_changed', ...e });
+      if (e.kind === 'schedule_error' && typeof notifyExternal === 'function') {
+        notifyExternal({ id: 'scheduler', name: 'Scheduled work' }, 'attention');
+      }
+    },
+  });
 
   // --- helpers --------------------------------------------------------------
 
@@ -457,8 +479,17 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
       // --- chat -------------------------------------------------------------
       if (POST && p === '/chat/say') {
         try {
-          const r = await chat.say({ slug: body.agent, message: body.message, busUrl: `http://127.0.0.1:${PORT_HINT}` });
+          const busUrl = `http://127.0.0.1:${PORT_HINT}`;
+          const r = await chat.say({ db, slug: body.agent, message: body.message, busUrl });
           broadcast({ t: 'chat', agent: body.agent });
+          // Self-improvement runs AFTER the reply has gone back, never before,
+          // and its result is not part of this response. Scheduled rather than
+          // awaited so a slow review cannot make chat feel slow.
+          setImmediate(() => {
+            reflect.reflect({ db, slug: body.agent, userText: body.message, replyText: r.reply, busUrl })
+              .then((out) => { if (out && out.saved && out.saved.length) broadcast({ t: 'memory_changed' }); })
+              .catch(() => { /* reflection can never fail a turn */ });
+          });
           return json(res, 200, r);
         } catch (err) {
           return json(res, 500, { error: String(err.message || err) });
@@ -532,6 +563,57 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
       if (GET && p.startsWith('/notes/')) {
         const n = db.getNote(decodeURIComponent(p.slice('/notes/'.length)));
         return n ? json(res, 200, { note: n }) : json(res, 404, { error: 'no such note' });
+      }
+
+      // --- scheduled work ---------------------------------------------------
+      //
+      // Being on a schedule does not widen what an agent may do: a scheduled run
+      // goes through the same MCP boundary as a chat turn, so provenance, the
+      // voice check and the daily send cap all still apply.
+      if (GET && p === '/schedules') {
+        return json(res, 200, {
+          schedules: db.listSchedules().map((s) => ({ ...s, every: scheduler.describeEvery(s.every_ms) })),
+          agents: registry.listAgents().map((a) => ({ slug: a.slug, name: a.name })),
+          running: runner ? runner.running() : [],
+        });
+      }
+      if (POST && p === '/schedules/create') {
+        if (!String(body.title || '').trim()) return json(res, 400, { error: 'title is required' });
+        if (!registry.loadAgent(body.agent)) return json(res, 400, { error: 'unknown agent' });
+        const s = db.createSchedule({
+          agent: body.agent, title: body.title, body: body.body,
+          everyMs: body.everyMs, firstRunAt: body.firstRunAt,
+        });
+        broadcast({ t: 'schedules_changed' });
+        return json(res, 200, { schedule: { ...s, every: scheduler.describeEvery(s.every_ms) } });
+      }
+      if (POST && p === '/schedules/enable') {
+        const ok = db.setScheduleEnabled(body.id, !!body.on);
+        broadcast({ t: 'schedules_changed' });
+        return json(res, 200, { updated: ok });
+      }
+      if (POST && p === '/schedules/delete') {
+        const gone = db.deleteSchedule(body.id);
+        broadcast({ t: 'schedules_changed' });
+        return json(res, 200, { deleted: gone });
+      }
+      // Run one now, without waiting for its slot. The claim path is untouched:
+      // this does not advance next_run, so the scheduled run still happens.
+      if (POST && p === '/schedules/run') {
+        const job = db.getSchedule(body.id);
+        if (!job) return json(res, 404, { error: 'no such schedule' });
+        scheduler.runJob(db, job, { busUrl: `http://127.0.0.1:${PORT_HINT}` }).then((result) => {
+          db.finishSchedule(job.id, result);
+          broadcast({ t: 'schedules_changed' });
+        });
+        return json(res, 200, { started: true });
+      }
+
+      // --- skills -----------------------------------------------------------
+      if (GET && p === '/skills') return json(res, 200, { skills: skills.listSkills(), dir: skills.SKILLS_DIR });
+      if (GET && p.startsWith('/skills/')) {
+        const s = skills.loadSkill(decodeURIComponent(p.slice('/skills/'.length)));
+        return s ? json(res, 200, { skill: s }) : json(res, 404, { error: 'no such skill' });
       }
 
       // --- memory -----------------------------------------------------------
@@ -612,6 +694,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
         for (const slug of targets) {
           // Fire and forget: a channel should not block on the slowest member.
           chat.say({
+            db,
             slug,
             message: `In channel #${channel}, Mitchell said: "${body.text}"\n\nReply briefly, as yourself, `
               + `for the whole channel to read. Other members can see your answer.`,

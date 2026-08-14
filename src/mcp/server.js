@@ -687,6 +687,26 @@ const TOOLS = [
     },
   },
   {
+    name: 'skill_load',
+    description:
+      'Read a skill in full. You are shown skill names and one-line descriptions all the time; this '
+      + 'fetches the actual instructions for one, when the task in front of you matches it. Load it '
+      + 'BEFORE doing the thing, not after — a skill exists because that procedure has gone wrong '
+      + 'before. Do not guess at the contents of a skill you have not read.',
+    inputSchema: {
+      type: 'object',
+      properties: { name: { type: 'string', description: 'The skill name, exactly as listed.' } },
+      required: ['name'],
+    },
+    run: async (a) => {
+      const r = await api(`/skills/${encodeURIComponent(a.name)}`, null, 'GET');
+      if (r.error) return text(`status: ${r.error}`, true);
+      const s = r.skill;
+      if (s.broken) return text(`status: that skill cannot be used — ${s.broken}`, true);
+      return text(`# ${s.name}\n${s.description}\n\n${s.body}${s.truncated ? '\n\n(truncated)' : ''}`);
+    },
+  },
+  {
     name: 'whoami',
     description: 'Report who you are in the agency: your slug, role, workspace, email, capabilities and which credential handles you hold.',
     inputSchema: { type: 'object', properties: {} },
