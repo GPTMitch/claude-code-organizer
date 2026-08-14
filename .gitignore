@@ -17,3 +17,6 @@ out/
 # logs & OS cruft
 *.log
 .DS_Store
+
+# built app bundle
+app/build/

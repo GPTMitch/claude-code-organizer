@@ -22,6 +22,7 @@ const gmail = require('../vault/gmail');
 const addr = require('../vault/addresses');
 const { maySendNow } = require('../vault/sending');
 const personality = require('../agents/personality');
+const chat = require('./chat');
 const fs = require('fs');
 const path = require('path');
 
@@ -38,7 +39,8 @@ function googleClient() {
   } catch (_) { return null; }
 }
 
-function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, spawnAgent }) {
+function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, spawnAgent, port }) {
+  const PORT_HINT = port || 4317;
   registry.ensureMiloHome();
   db.open();
 
@@ -152,7 +154,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality)(\/|$)/.test(p)) return false;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat)(\/|$)/.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -391,6 +393,22 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
       }
 
       if (GET && p === '/addresses') return json(res, 200, { addresses: ledger.list(q('origin')) });
+
+      // --- chat -------------------------------------------------------------
+      if (POST && p === '/chat/say') {
+        try {
+          const r = await chat.say({ slug: body.agent, message: body.message, busUrl: `http://127.0.0.1:${PORT_HINT}` });
+          broadcast({ t: 'chat', agent: body.agent });
+          return json(res, 200, r);
+        } catch (err) {
+          return json(res, 500, { error: String(err.message || err) });
+        }
+      }
+      if (GET && p.startsWith('/chat/')) {
+        const slug = decodeURIComponent(p.slice('/chat/'.length));
+        return json(res, 200, { history: chat.history(slug), threadId: chat.threadId(slug) });
+      }
+      if (POST && p === '/chat/reset') return json(res, 200, { reset: chat.resetThread(body.agent) });
 
       // --- personality ------------------------------------------------------
       if (POST && p === '/personality/remember') {

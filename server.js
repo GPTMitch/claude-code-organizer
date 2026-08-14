@@ -926,7 +926,7 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 // other attention state — including the CCO_NOTIFY_CMD iMessage hook.
 const { createAgencyRoutes } = require('./src/agency/routes');
 const handleAgency = createAgencyRoutes({
-  sessions, setStatus, broadcast, notifyExternal,
+  sessions, setStatus, broadcast, notifyExternal, port: PORT,
   // Spawning is the Organizer's job, not the agency module's — it owns the PTY
   // table and the capacity guard. Passed in so an agent can start a worker.
   spawnAgent: (slug, name, taskId) => {
@@ -941,7 +941,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   // Returns true when it handled the request; anything else falls through.
-  if (/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality)(\/|$)/.test(url.pathname)) {
+  if (/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat)(\/|$)/.test(url.pathname)) {
     handleAgency(req, res, url).catch((err) => {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: String(err.message || err) }));
