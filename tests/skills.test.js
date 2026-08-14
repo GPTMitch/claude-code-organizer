@@ -122,3 +122,19 @@ test('the shipped skills are written once and never overwrite an edit', () => {
   delete require.cache[require.resolve('../src/agents/skills')];
   fs.rmSync(fresh, { recursive: true, force: true });
 });
+
+test('a folder that is clearly meant to be a skill but is misnamed is REPORTED', () => {
+  // Copying ~/.claude/skills/Layr or artifact_design across is the stated use
+  // case. Dropping them without a word reads as the feature being broken.
+  fs.mkdirSync(path.join(dir, 'Layr'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Layr', 'SKILL.md'), '---\nname: layr\ndescription: d\n---\n\nbody');
+  const listed = skills.listSkills().find((s) => s.name === 'Layr');
+  assert.ok(listed, 'it must appear at all');
+  assert.match(listed.broken, /lowercase/);
+  assert.ok(!skills.promptFor().includes('Layr'), 'but it must not be offered to the agent');
+});
+
+test('a folder with no SKILL.md stays silent, because it is not a skill', () => {
+  fs.mkdirSync(path.join(dir, 'Some Random Folder'), { recursive: true });
+  assert.ok(!skills.listSkills().some((s) => s.name === 'Some Random Folder'));
+});

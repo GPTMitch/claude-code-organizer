@@ -491,7 +491,8 @@ function writeMemory({ agent, kind, title, body, weight, source }) {
 }
 const getMemory = (agent, title) => open()
   .prepare('select * from memories where agent = ? and title = ?').get(String(agent), String(title)) || null;
-const listMemories = (agent, limit = 500) => (agent
+const MEMORY_PAGE = 500;
+const listMemories = (agent, limit = MEMORY_PAGE) => (agent
   ? open().prepare('select * from memories where agent = ? order by updated_at desc limit ?').all(String(agent), Number(limit) || 500)
   : open().prepare('select * from memories order by updated_at desc limit ?').all(Number(limit) || 500));
 function forgetMemory(agent, title) {
@@ -537,11 +538,15 @@ function searchAll(q, { kind, agent, limit = 25 } = {}) {
   if (kind) { where.push('kind = ?'); args.push(String(kind)); }
   if (agent) { where.push('agent = ?'); args.push(String(agent)); }
   args.push(Math.min(Number(limit) || 25, 100));
-  try {
-    return open().prepare(
-      `select ref, kind, agent, at, title, snippet(search, 5, '«', '»', '…', 18) as excerpt, rank
-       from search where ${where.join(' and ')} order by rank limit ?`).all(...args);
-  } catch (_) { return []; }
+  // A failed search must NOT look like an empty one. `recall` and
+  // `search_history` sit on top of this, and the shipped skill tells the agent to
+  // exhaust both BEFORE saying "nothing on record" — so a broken index would
+  // produce a confident false negative about Mitchell's own clients, which is
+  // precisely where a wrong answer costs most. Malformed user input is the one
+  // benign case and is already handled by quoting every token in ftsQuery.
+  return open().prepare(
+    `select ref, kind, agent, at, title, snippet(search, 5, '«', '»', '…', 18) as excerpt, rank
+     from search where ${where.join(' and ')} order by rank limit ?`).all(...args);
 }
 
 // --- turns ------------------------------------------------------------------

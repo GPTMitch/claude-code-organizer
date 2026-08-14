@@ -131,3 +131,23 @@ test('forgetting a memory also removes it from the search index', () => {
   assert.equal(db.searchAll('Perkinston').length, 0, 'and no longer findable after');
   assert.equal(db.forgetMemory('scout', 'Perkinston lot'), false, 'forgetting twice is not an error');
 });
+
+test('a broken search index throws rather than reporting "nothing found"', () => {
+  // recall and search_history sit on this, and the shipped skill tells the agent
+  // to exhaust both before saying "nothing on record". Swallowing a SQL error
+  // therefore produces a confident false negative about Mitchell's own clients.
+  const db = require('../src/bus/db');
+  const d = db.open();
+  d.exec('drop table if exists search');
+  assert.throws(() => db.searchAll('anything'), /search|no such table|sql/i);
+  // Put it back so the rest of the suite is unaffected.
+  d.exec(`create virtual table if not exists search using fts5(
+    ref unindexed, kind unindexed, agent unindexed, at unindexed, title, body)`);
+});
+
+test('punctuation in a query is still handled, not thrown', () => {
+  const db = require('../src/bus/db');
+  for (const q of ["who@example.com", "don't", "-- drop", "  ", "a*b"]) {
+    assert.doesNotThrow(() => db.searchAll(q), `query ${JSON.stringify(q)} must not throw`);
+  }
+});

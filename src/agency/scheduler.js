@@ -7,11 +7,16 @@
 // it runs when there is no one to notice it going wrong. Two properties matter
 // more than anything else it does:
 //
-//   1. A slot fires at most once. `claimDueSchedules` pushes `next_run` forward
-//      in the same statement that reads the due row, BEFORE any work starts. If
-//      the process dies mid-job the slot has already moved on. The alternative
-//      failure — a crash-retry re-reading a due row and running it again — sends
-//      a second email, and there is no undo for that.
+//   1. A slot fires at most once. `claimDueSchedules` advances `next_run` inside
+//      an IMMEDIATE transaction with a compare-and-swap, BEFORE any work starts,
+//      so a process that dies mid-job finds the slot already moved and a second
+//      runner racing for it loses cleanly. The alternative failure sends a second
+//      email, and there is no undo for that.
+//
+//      An earlier version of this comment claimed the read and the write were
+//      one statement. They were not — it was a SELECT then a loop of UPDATEs —
+//      and the claim survived only because a single process could not observe
+//      the gap. Two can, and two is the normal case here.
 //
 //   2. Autonomy is not widened by being scheduled. A scheduled run goes through
 //      exactly the same MCP boundary as a chat turn, so provenance, the voice
@@ -109,7 +114,14 @@ function startScheduler(db, { busUrl, onEvent } = {}) {
   async function tick() {
     if (stopped) return;
     let due = [];
-    try { due = db.claimDueSchedules(Date.now()); } catch (_) { due = []; }
+    try { due = db.claimDueSchedules(Date.now()); }
+    catch (err) {
+      // A locked or corrupt database made every schedule stop indefinitely with
+      // no signal anywhere — the same shape as reporting a broken search as "no
+      // results". The runner must survive it, but it must also say so.
+      due = [];
+      if (onEvent) onEvent({ kind: 'schedule_error', error: String(err && err.message || err) });
+    }
     for (const job of due) {
       if (running.has(job.id)) continue;      // still working from last time
       running.add(job.id);

@@ -49,7 +49,15 @@ function parseFrontmatter(raw) {
 function readSkill(dir, name) {
   const file = path.join(dir, name, 'SKILL.md');
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (_) { return null; }
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (err) {
+    // No SKILL.md at all means this directory is not a skill — silence is right.
+    // Anything else (permissions, a bad symlink, an I/O error) is a skill that
+    // exists and cannot be read, and reporting that as "not a skill" is how you
+    // stare at a folder wondering why the agent ignores it.
+    if (err && err.code === 'ENOENT') return null;
+    return { name, file, broken: `could not read SKILL.md (${err.code || 'error'})` };
+  }
   const { meta, body } = parseFrontmatter(raw);
   if (!body) return { name, file, broken: 'SKILL.md has no body' };
   return {
@@ -71,7 +79,17 @@ function listSkills() {
   const out = [];
   for (const e of entries) {
     if (!e.isDirectory()) continue;
-    if (!NAME_RE.test(e.name)) continue;          // also the path-traversal guard
+    if (!NAME_RE.test(e.name)) {
+      // Reported, not silently dropped. Copying `~/.claude/skills/Layr` or
+      // `artifact_design` across is the stated use case, and a capital letter,
+      // a space or an underscore made them vanish without a word — which reads
+      // as the feature being broken rather than the name being wrong.
+      if (fs.existsSync(path.join(SKILLS_DIR, e.name, 'SKILL.md'))) {
+        out.push({ name: e.name, file: path.join(SKILLS_DIR, e.name, 'SKILL.md'),
+          broken: 'folder name must be lowercase letters, numbers and hyphens' });
+      }
+      continue;
+    }
     const s = readSkill(SKILLS_DIR, e.name);
     if (s) out.push(s);
   }

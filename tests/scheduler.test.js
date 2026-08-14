@@ -161,3 +161,15 @@ test('two processes racing for one slot: it fires once, and the loser does not t
   assert.equal(runs, '1', `the slot advanced exactly once (got ${JSON.stringify(runs)}; claims were ${a} / ${b})`);
   fs.rmSync(path.dirname(raceDb), { recursive: true, force: true });
 });
+
+test('a database failure is reported, not silently read as "nothing due"', () => {
+  // Swallowing this made every schedule stop forever with no signal anywhere.
+  const broken = { claimDueSchedules() { throw new Error('database is locked'); } };
+  const seen = [];
+  const runner = sched.startScheduler(broken, { onEvent: (e) => seen.push(e) });
+  runner.tick();
+  runner.stop();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].kind, 'schedule_error');
+  assert.match(seen[0].error, /locked/);
+});
