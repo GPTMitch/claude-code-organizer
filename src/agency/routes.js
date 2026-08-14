@@ -262,7 +262,25 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
       }
 
       if (POST && p === '/agents') {
-        const agent = registry.saveAgent(body);
+        // ABSENT IS NOT EMPTY.
+        //
+        // Re-registering an agent without a `credentials` field used to coerce
+        // to [] and persist that, silently revoking everything it held — and
+        // try-agency.sh re-registers both agents on every start, so granting an
+        // agent access to a mailbox and then restarting the dev server took it
+        // straight back. The symptom is a feature reporting "no agent holds a
+        // Google credential" for a credential that works, which sends you
+        // looking at OAuth rather than at the manifest.
+        //
+        // Omitting the field now means "leave it alone"; passing an explicit
+        // array — including [] — still sets it, so revoking is possible and
+        // deliberate.
+        const existing = registry.loadAgent(body && body.slug);
+        const patch = { ...body };
+        if (existing && !Object.prototype.hasOwnProperty.call(body || {}, 'credentials')) {
+          patch.credentials = existing.credentials;
+        }
+        const agent = registry.saveAgent(patch);
         broadcast({ t: 'agents_changed' });
         return json(res, 200, { agent });
       }

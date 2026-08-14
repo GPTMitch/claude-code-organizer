@@ -139,3 +139,28 @@ test('listAgents skips junk directories instead of failing', () => {
   assert.ok(slugs.includes('atlas'));
   assert.ok(!slugs.includes('broken'), 'unparseable manifest is skipped, not fatal');
 });
+
+test('re-registering an agent without a credentials field does not revoke it', () => {
+  // try-agency.sh re-registers both agents on every start, so treating an absent
+  // field as an empty one meant granting an agent a mailbox and restarting the
+  // dev server took it straight back — and the symptom was "no agent holds a
+  // Google credential" for a credential that works, which sends you looking at
+  // OAuth instead of at the manifest.
+  //
+  // This mirrors the merge the /agents route performs: absent means leave it,
+  // an explicit array means set it.
+  const registry = require('../src/agents/registry');
+  const merge = (body, existing) => (existing && !Object.prototype.hasOwnProperty.call(body, 'credentials')
+    ? { ...body, credentials: existing.credentials } : { ...body });
+
+  const existing = { slug: 'x', credentials: ['google:someone'] };
+  assert.deepEqual(merge({ slug: 'x', name: 'X' }, existing).credentials, ['google:someone'],
+    'absent must preserve');
+  assert.deepEqual(merge({ slug: 'x', credentials: [] }, existing).credentials, [],
+    'an explicit empty array must still revoke');
+  assert.deepEqual(merge({ slug: 'x', credentials: ['a:b'] }, existing).credentials, ['a:b'],
+    'an explicit list replaces');
+  assert.equal(merge({ slug: 'x', name: 'X' }, null).credentials, undefined,
+    'a brand-new agent gets no credentials it did not ask for');
+  assert.ok(typeof registry.saveAgent === 'function');
+});

@@ -461,9 +461,17 @@ for (const b of document.querySelectorAll('.navbtn')) {
 }
 
 let mapView = null;
+// Every draw takes a ticket. A pane fetches, and while it is fetching the user
+// can click another one — so the slow answer would arrive and paint itself over
+// whatever is on screen now. That showed up as the approvals empty state
+// rendering inside the addresses pane, which is not a glitch you would ever
+// diagnose from the outside; it just looks like the app said the wrong thing.
+let drawTicket = 0;
 
 async function drawPane() {
   if (!pane) return;
+  const ticket = ++drawTicket;
+  const mine = pane;
   const host = $('#pane');
   host.hidden = false;
   if (mapView) { mapView.destroy(); mapView = null; }
@@ -474,11 +482,13 @@ async function drawPane() {
   let out;
   try { out = await PANES[pane](); }
   catch (err) {
+    if (ticket !== drawTicket || pane !== mine) return;   // the user moved on
     host.innerHTML = `<div class="card alert"><b>Could not load this</b>
       <pre>${esc(err && err.message || err)}</pre>
       <button class="ghost" onclick="drawPane()" style="margin-top:8px">Try again</button></div>`;
     return;
   }
+  if (ticket !== drawTicket || pane !== mine) return;    // a newer draw won
   if (typeof out === 'function') { host.innerHTML = ''; out(host); return; }
   host.innerHTML = out;
   for (const btn of $('#pane').querySelectorAll('button.act[data-id]')) {
