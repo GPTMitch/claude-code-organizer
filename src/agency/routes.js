@@ -23,6 +23,8 @@ const addr = require('../vault/addresses');
 const { maySendNow } = require('../vault/sending');
 const personality = require('../agents/personality');
 const chat = require('./chat');
+const research = require('./research');
+const calendar = require('../vault/calendar');
 const fs = require('fs');
 const path = require('path');
 
@@ -154,7 +156,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat)(\/|$)/.test(p)) return false;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality|chat|research|notes|calendar)(\/|$)/.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -409,6 +411,117 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
         return json(res, 200, { history: chat.history(slug), threadId: chat.threadId(slug) });
       }
       if (POST && p === '/chat/reset') return json(res, 200, { reset: chat.resetThread(body.agent) });
+
+      // --- research ---------------------------------------------------------
+      if (POST && p === '/research/start') {
+        try {
+          const job = research.start({
+            db, slug: body.agent || 'scout', question: body.question,
+            busUrl: `http://127.0.0.1:${PORT_HINT}`,
+            onDone: (r) => broadcast({ t: 'research_changed', id: r && r.id }),
+          });
+          postEvent({ channel: 'dispatch', author: job.agent, kind: 'research_started', body: { id: job.id, question: job.question } });
+          broadcast({ t: 'research_changed', id: job.id });
+          return json(res, 200, { research: job });
+        } catch (err) { return json(res, 400, { error: String(err.message || err) }); }
+      }
+      if (POST && p === '/research/note') {
+        db.addSource({ researchId: body.id, url: body.url, title: body.title, note: body.note });
+        broadcast({ t: 'research_changed', id: body.id });
+        return json(res, 200, { ok: true });
+      }
+      if (POST && p === '/research/finish') {
+        const r = db.finishResearch(body.id, { status: body.status, answer: body.answer });
+        if (r) postEvent({ channel: 'dispatch', author: r.agent, kind: 'research_done', body: { id: r.id, question: r.question } });
+        broadcast({ t: 'research_changed', id: body.id });
+        return json(res, 200, { research: r });
+      }
+      if (GET && p === '/research') return json(res, 200, { research: db.listResearch() });
+      if (GET && p.startsWith('/research/')) {
+        const r = db.getResearch(p.slice('/research/'.length));
+        return r ? json(res, 200, { research: r }) : json(res, 404, { error: 'no such research' });
+      }
+
+      // --- calendar ---------------------------------------------------------
+      if (POST && p === '/calendar/upcoming') {
+        const decision = broker.request({
+          agent: body.agent, action: 'calendar.read', credential: body.credential,
+          detail: { days: body.days }, sessionId: body.sessionId,
+        });
+        if (decision.outcome === 'denied') return json(res, 403, { error: decision.reason });
+        const client = googleClient();
+        if (!client) return json(res, 400, { error: 'no Google client configured' });
+        try {
+          const events = await broker.withSecret(body.agent, body.credential, () => (
+            calendar.upcoming({ handle: body.credential, client, days: body.days })
+          ));
+          return json(res, 200, { events });
+        } catch (err) { return json(res, 200, { error: String(err.message || err), events: [] }); }
+      }
+
+      // --- notes ------------------------------------------------------------
+      if (POST && p === '/notes/write') {
+        const note = db.writeNote({ title: body.title, body: body.body, author: body.agent || 'mitchell' });
+        broadcast({ t: 'notes_changed' });
+        return json(res, 200, { note });
+      }
+      if (POST && p === '/notes/delete') {
+        const gone = db.deleteNote(body.title);
+        broadcast({ t: 'notes_changed' });
+        return json(res, 200, { deleted: gone });
+      }
+      if (GET && p === '/notes') return json(res, 200, { notes: db.listNotes() });
+      if (GET && p.startsWith('/notes/')) {
+        const n = db.getNote(decodeURIComponent(p.slice('/notes/'.length)));
+        return n ? json(res, 200, { note: n }) : json(res, 404, { error: 'no such note' });
+      }
+
+      // --- channel membership + addressing an agent in a channel ------------
+      if (POST && p === '/channels/join') {
+        db.joinChannel(body.channel, body.slug || body.agent);
+        postEvent({ channel: body.channel, author: 'system', kind: 'joined', body: { agent: body.slug || body.agent } });
+        broadcast({ t: 'channels_changed' });
+        return json(res, 200, { members: db.channelMembers(body.channel) });
+      }
+      if (POST && p === '/channels/leave') {
+        db.leaveChannel(body.channel, body.slug || body.agent);
+        broadcast({ t: 'channels_changed' });
+        return json(res, 200, { members: db.channelMembers(body.channel) });
+      }
+      if (GET && p.startsWith('/channels/')) {
+        const ch = decodeURIComponent(p.slice('/channels/'.length));
+        return json(res, 200, { channel: ch, members: db.channelMembers(ch), events: db.readEvents({ channel: ch, limit: 200 }) });
+      }
+
+      // Mitchell speaking in a channel. Any agent @mentioned — or, if he
+      // mentions nobody, every member — gets the message and replies IN the
+      // channel. That is what makes an agent a member rather than a process:
+      // it is addressable by name, and its answer is visible to the others.
+      if (POST && p === '/channels/say') {
+        const channel = body.channel || 'dispatch';
+        postEvent({ channel, author: 'mitchell', kind: 'message', body: { text: body.text } });
+        const members = db.channelMembers(channel).map((m) => m.agent);
+        const mentioned = (String(body.text || '').match(/@([a-z0-9-]+)/gi) || [])
+          .map((m) => m.slice(1).toLowerCase()).filter((m) => members.includes(m));
+        const targets = mentioned.length ? mentioned : members;
+        for (const slug of targets) {
+          // Fire and forget: a channel should not block on the slowest member.
+          chat.say({
+            slug,
+            message: `In channel #${channel}, Mitchell said: "${body.text}"\n\nReply briefly, as yourself, `
+              + `for the whole channel to read. Other members can see your answer.`,
+            busUrl: `http://127.0.0.1:${PORT_HINT}`,
+          }).then((r) => {
+            postEvent({ channel, author: slug, kind: 'message', body: { text: r.reply } });
+            broadcast({ t: 'channels_changed', channel });
+          }).catch((err) => {
+            postEvent({ channel, author: slug, kind: 'error', body: { text: `could not reply: ${err.message}` } });
+            broadcast({ t: 'channels_changed', channel });
+          });
+        }
+        broadcast({ t: 'channels_changed', channel });
+        return json(res, 200, { asked: targets });
+      }
 
       // --- personality ------------------------------------------------------
       if (POST && p === '/personality/remember') {

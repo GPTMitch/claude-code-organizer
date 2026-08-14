@@ -94,7 +94,12 @@
 <aside>
   <div class="brand">Milo</div>
   <div id="agents"></div>
+  <div class="brand" style="padding-top:14px">Channels</div>
+  <div id="channels"></div>
   <div class="rail-foot">
+    <button class="navbtn" data-pane="research">Research <b id="running"></b></button>
+    <button class="navbtn" data-pane="notes">Notes</button>
+    <button class="navbtn" data-pane="calendar">Calendar</button>
     <button class="navbtn" data-pane="approvals">Waiting on you <b id="pending"></b></button>
     <button class="navbtn" data-pane="addresses">Who it may contact</button>
     <button class="navbtn" data-pane="audit">Credential use</button>
@@ -126,6 +131,8 @@ const ago = (ms) => { const s = Math.max(0, Math.round((Date.now()-ms)/1000));
   return s<60 ? s+'s ago' : s<3600 ? Math.round(s/60)+'m ago' : s<86400 ? Math.round(s/3600)+'h ago' : Math.round(s/86400)+'d ago'; };
 
 let agents = [], current = null, busy = false, pane = null;
+let mode = 'agent';          // 'agent' = one-to-one chat, 'channel' = the room
+let channel = null;
 
 async function loadAgents() {
   const { agents: list = [] } = await get('/agents');
@@ -139,11 +146,63 @@ async function loadAgents() {
   for (const el of document.querySelectorAll('.agent')) {
     el.onclick = () => { pane = null; $('#pane').hidden = true; select(el.dataset.slug); };
   }
-  if (!current && list.length) select(list[0].slug);
+  if (!current && list.length && mode === 'agent') select(list[0].slug);
+  await loadChannels();
+}
+
+async function loadChannels() {
+  const { channels = [] } = await get('/channels');
+  const names = channels.map((c) => c.channel);
+  if (!names.includes('dispatch')) names.unshift('dispatch');
+  $('#channels').innerHTML = names.map((c) => `
+    <div class="agent" data-channel="${esc(c)}" aria-selected="${mode === 'channel' && c === channel}">
+      <div class="dot" style="color:var(--accent)">#</div>
+      <div class="grow"><b>${esc(c)}</b></div>
+    </div>`).join('');
+  for (const el of document.querySelectorAll('[data-channel]')) {
+    el.onclick = () => { pane = null; $('#pane').hidden = true; openChannel(el.dataset.channel); };
+  }
+}
+
+async function openChannel(name) {
+  mode = 'channel'; channel = name; current = null;
+  const { members = [], events = [] } = await get('/channels/' + encodeURIComponent(name));
+  $('#title').textContent = '#' + name;
+  $('#sub').textContent = members.length
+    ? '· ' + members.map((m) => m.agent).join(', ')
+    : '· no agents in here yet — add one below';
+  for (const el of document.querySelectorAll('.agent')) {
+    el.setAttribute('aria-selected', el.dataset.channel === name);
+  }
+  renderChannel(events, members);
+  $('#input').placeholder = members.length ? `Message #${name} — @name to address one agent` : `Message #${name}…`;
+  $('#input').focus();
+}
+
+function renderChannel(events, members) {
+  const s = $('#stream');
+  const joinable = agents.filter((a) => !members.some((m) => m.agent === a.slug));
+  const bar = joinable.length
+    ? `<div class="card"><span class="dim">Add to this channel:</span> ` +
+      joinable.map((a) => `<button class="ghost join" data-slug="${esc(a.slug)}">${esc(a.name)}</button>`).join(' ') +
+      `</div>`
+    : '';
+  s.innerHTML = bar + (events.length
+    ? events.map((e) => `
+        <div class="msg ${e.author === 'mitchell' ? 'me' : 'them'}">
+          <div class="who">${esc(e.author)}${e.kind !== 'message' ? ` · ${esc(e.kind)}` : ''}</div>
+          <div class="bubble">${esc(e.body.text ?? JSON.stringify(e.body))}</div>
+        </div>`).join('')
+    : '<div class="empty"><h2>#' + esc(channel) + '</h2><div>Add an agent, then talk to the room.</div></div>');
+  for (const b of s.querySelectorAll('.join')) {
+    b.onclick = async () => { await post('/channels/join', { channel, slug: b.dataset.slug }); openChannel(channel); };
+  }
+  s.scrollTop = s.scrollHeight;
 }
 
 async function select(slug) {
-  current = slug;
+  mode = 'agent'; channel = null; current = slug;
+  $('#input').placeholder = 'Message your agent…';
   const a = agents.find((x) => x.slug === slug) || {};
   $('#title').textContent = a.name || slug;
   $('#sub').textContent = a.model ? `· ${a.model}` : '';
@@ -185,6 +244,17 @@ $('#composer').onsubmit = async (e) => {
   box.value = ''; box.style.height = 'auto';
   append('user', msg);
   busy = true; $('#send').disabled = true;
+
+  if (mode === 'channel') {
+    // A channel does not block on the slowest member — replies land as they
+    // arrive, which is the point of a room rather than a conversation.
+    const r = await post('/channels/say', { channel, text: msg });
+    append('agent', r.asked && r.asked.length ? `asked ${r.asked.join(', ')}…` : 'nobody is in this channel yet', 'thinking');
+    busy = false; $('#send').disabled = false; $('#input').focus();
+    setTimeout(() => openChannel(channel), 3000);
+    return;
+  }
+
   const pending = append('agent', 'thinking…', 'thinking');
   try {
     const r = await post('/chat/say', { agent: current, message: msg });
@@ -203,7 +273,7 @@ $('#input').onkeydown = (e) => {
 };
 $('#input').oninput = (e) => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; };
 $('#reset').onclick = async () => {
-  if (!current) return;
+  if (mode === 'channel' || !current) return;
   await post('/chat/reset', { agent: current });
   render([]);
 };
@@ -211,6 +281,55 @@ $('#reset').onclick = async () => {
 // --- panes ------------------------------------------------------------------
 
 const PANES = {
+  async research() {
+    const { research = [] } = await get('/research');
+    const form = `<div class="card">
+      <div class="row">
+        <input id="q" class="grow" placeholder="Ask it to go and find something out…"
+          style="background:#0e1013;border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:8px 11px;font:inherit">
+        <button class="act approve" id="go">Research it</button>
+      </div>
+      <div class="dim" style="margin-top:7px">It browses, reads, and notes each finding with the page it came from. Minutes, not seconds.</div>
+    </div>`;
+    const list = research.map((r) => `
+      <div class="card">
+        <div class="row">
+          <span class="tag ${r.status === 'done' ? 'discovered' : r.status === 'running' ? '' : 'blocked'}">${esc(r.status)}</span>
+          <div class="grow"><b>${esc(r.question)}</b>
+            <span class="dim">· ${esc(r.agent)} · ${ago(r.updated_at)}</span></div>
+          <button class="ghost open" data-id="${r.id}">Open</button>
+        </div>
+        ${r.answer ? `<pre>${esc(r.answer.slice(0, 400))}${r.answer.length > 400 ? '…' : ''}</pre>` : ''}
+      </div>`).join('') || '<div class="empty">Nothing researched yet.</div>';
+    return form + list;
+  },
+  async notes() {
+    const { notes = [] } = await get('/notes');
+    return `<div class="card">
+        <div class="row">
+          <input id="nt" placeholder="Note title" style="background:#0e1013;border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:8px 11px;font:inherit">
+          <button class="act approve" id="save">Save</button>
+        </div>
+        <textarea id="nb" rows="4" placeholder="Write something you and your agents both need…"
+          style="width:100%;margin-top:8px;background:#0e1013;border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:9px;font:inherit"></textarea>
+      </div>` +
+      (notes.map((n) => `
+        <div class="card"><div class="row">
+          <div class="grow"><b>${esc(n.title)}</b> <span class="dim">· ${esc(n.author)} · ${ago(n.updated_at)}</span></div>
+          <button class="ghost del" data-title="${esc(n.title)}">Delete</button>
+        </div><pre>${esc(n.body)}</pre></div>`).join('') || '<div class="empty">No notes yet.</div>');
+  },
+  async calendar() {
+    const holder = agents.find((a) => (a.credentials || []).some((c) => c.handle.startsWith('google:')));
+    if (!holder) return '<div class="empty">No agent holds a Google credential yet.</div>';
+    const cred = holder.credentials.find((c) => c.handle.startsWith('google:')).handle;
+    const r = await post('/calendar/upcoming', { agent: holder.slug, credential: cred, days: 14 });
+    if (r.error) return `<div class="card alert"><b>Calendar not available</b><pre>${esc(r.error)}</pre></div>`;
+    if (!r.events.length) return '<div class="empty">Nothing on the calendar in the next fortnight.</div>';
+    return `<div class="card"><table>${r.events.map((e) => `
+      <tr><td>${esc(new Date(e.start).toLocaleString([], e.allDay ? { dateStyle:'medium' } : { dateStyle:'medium', timeStyle:'short' }))}</td>
+          <td>${esc(e.summary)}</td><td class="dim">${esc(e.location || '')}</td></tr>`).join('')}</table></div>`;
+  },
   async approvals() {
     const { approvals = [] } = await get('/approvals?status=pending');
     return approvals.length ? approvals.map((a) => `
@@ -255,12 +374,45 @@ async function drawPane() {
   if (!pane) return;
   $('#pane').hidden = false;
   $('#pane').innerHTML = await PANES[pane]();
-  for (const btn of $('#pane').querySelectorAll('button.act')) {
+  for (const btn of $('#pane').querySelectorAll('button.act[data-id]')) {
     btn.onclick = async () => {
       for (const x of $('#pane').querySelectorAll('button.act')) x.disabled = true;
       await post('/approvals/decide', { id: Number(btn.dataset.id), approve: btn.dataset.ok === '1' });
       drawPane(); refreshBadge();
     };
+  }
+  const go = $('#go');
+  if (go) go.onclick = async () => {
+    const q = $('#q').value.trim();
+    if (!q) return;
+    go.disabled = true; go.textContent = 'starting…';
+    await post('/research/start', { agent: (agents[0] || {}).slug, question: q });
+    drawPane();
+  };
+  for (const b of $('#pane').querySelectorAll('.open')) {
+    b.onclick = async () => {
+      const { research: r } = await get('/research/' + b.dataset.id);
+      $('#pane').innerHTML = `<div class="card">
+          <button class="ghost" onclick="pane='research';drawPane()">← back</button>
+          <h2 style="font-size:15px;margin:12px 0 4px">${esc(r.question)}</h2>
+          <div class="dim">${esc(r.agent)} · ${esc(r.status)}</div>
+          <pre style="color:var(--ink);font-size:13.5px;margin-top:12px">${esc(r.answer || '(still working)')}</pre>
+        </div>
+        <div class="card"><b>Sources it actually read</b>
+          <table>${r.sources.map((x) => `<tr>
+            <td class="dim">${ago(x.ts)}</td>
+            <td>${esc(x.note)}${x.url ? `<div class="dim">${esc(x.url)}</div>` : ''}</td></tr>`).join('')
+            || '<tr><td class="dim">no findings recorded yet</td></tr>'}</table></div>`;
+    };
+  }
+  const save = $('#save');
+  if (save) save.onclick = async () => {
+    const t = $('#nt').value.trim(); if (!t) return;
+    await post('/notes/write', { title: t, body: $('#nb').value, agent: 'mitchell' });
+    drawPane();
+  };
+  for (const b of $('#pane').querySelectorAll('.del')) {
+    b.onclick = async () => { await post('/notes/delete', { title: b.dataset.title }); drawPane(); };
   }
 }
 
@@ -268,6 +420,9 @@ async function refreshBadge() {
   const { approvals = [] } = await get('/approvals?status=pending');
   $('#pending').textContent = approvals.length || '';
   if (window.milo && window.milo.badge) window.milo.badge(approvals.length);
+  const { research = [] } = await get('/research');
+  const running = research.filter((r) => r.status === 'running').length;
+  $('#running').textContent = running || '';
 }
 
 loadAgents(); refreshBadge();
@@ -279,6 +434,8 @@ try {
     const t = JSON.parse(m.data).t;
     if (['approval','approvals_changed'].includes(t)) { refreshBadge(); if (pane) drawPane(); }
     if (t === 'agents_changed') loadAgents();
+    if (t === 'research_changed') { refreshBadge(); if (pane === 'research') drawPane(); }
+    if (t === 'channels_changed' && mode === 'channel') openChannel(channel);
   };
 } catch (_) {}
 </script>

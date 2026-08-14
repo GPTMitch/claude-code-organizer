@@ -82,6 +82,52 @@ create table if not exists audit (
   detail     text    not null default '{}'
 );
 create index if not exists audit_agent on audit (agent, id);
+
+-- Deep research. Sources are their own rows rather than a blob on the answer,
+-- so a claim can always be traced back to where it came from — an answer whose
+-- sources cannot be checked is the failure mode of every research tool.
+create table if not exists research (
+  id         integer primary key autoincrement,
+  question   text not null,
+  agent      text not null,
+  status     text not null default 'running',
+  answer     text,
+  session_id text,
+  created_at integer not null,
+  updated_at integer not null
+);
+create index if not exists research_status on research (status);
+
+create table if not exists research_sources (
+  id          integer primary key autoincrement,
+  research_id integer not null references research(id),
+  url         text,
+  title       text,
+  note        text not null,
+  ts          integer not null
+);
+create index if not exists research_sources_rid on research_sources (research_id, id);
+
+-- Which agents are members of which channel. Buzz's shape: an agent in a
+-- channel is a member with a name and history, not a process piped into it.
+create table if not exists channel_members (
+  channel  text not null,
+  agent    text not null,
+  joined_at integer not null,
+  primary key (channel, agent)
+);
+
+-- Shared notes. Both Mitchell and the agents read and write these, so they are
+-- the durable middle ground between a chat message (gone) and a file (invisible).
+create table if not exists notes (
+  id         integer primary key autoincrement,
+  title      text not null unique,
+  body       text not null default '',
+  author     text not null,
+  created_at integer not null,
+  updated_at integer not null
+);
+create index if not exists notes_updated on notes (updated_at desc);
 `;
 
 const TASK_STATUS = new Set(['open', 'claimed', 'done', 'failed', 'cancelled']);
@@ -262,6 +308,79 @@ function readAudit({ agent, limit = 200 } = {}) {
   return rows.map((r) => ({ ...r, detail: unjson(r.detail) }));
 }
 
+// --- research ---------------------------------------------------------------
+
+function createResearch({ question, agent }) {
+  const ts = now();
+  const info = open().prepare(
+    "insert into research (question, agent, status, created_at, updated_at) values (?, ?, 'running', ?, ?)"
+  ).run(String(question), String(agent), ts, ts);
+  return getResearch(Number(info.lastInsertRowid));
+}
+
+function getResearch(id) {
+  const row = open().prepare('select * from research where id = ?').get(Number(id));
+  if (!row) return null;
+  row.sources = open().prepare('select * from research_sources where research_id = ? order by id asc').all(Number(id));
+  return row;
+}
+
+function addSource({ researchId, url, title, note }) {
+  const info = open().prepare(
+    'insert into research_sources (research_id, url, title, note, ts) values (?, ?, ?, ?, ?)'
+  ).run(Number(researchId), url ? String(url) : null, title ? String(title) : null, String(note || ''), now());
+  open().prepare('update research set updated_at = ? where id = ?').run(now(), Number(researchId));
+  return Number(info.lastInsertRowid);
+}
+
+/** Terminal states are final, so a late writer cannot overwrite a finished answer. */
+function finishResearch(id, { status = 'done', answer = '' } = {}) {
+  const ok = ['done', 'failed', 'cancelled'].includes(status) ? status : 'done';
+  const info = open().prepare(
+    "update research set status = ?, answer = ?, updated_at = ? where id = ? and status = 'running'"
+  ).run(ok, String(answer || ''), now(), Number(id));
+  return info.changes === 1 ? getResearch(id) : null;
+}
+
+function setResearchSession(id, sessionId) {
+  open().prepare('update research set session_id = ? where id = ?').run(String(sessionId), Number(id));
+}
+
+const listResearch = (limit = 50) => open()
+  .prepare('select id, question, agent, status, answer, created_at, updated_at from research order by id desc limit ?')
+  .all(Math.min(Number(limit) || 50, 200));
+
+// --- channel membership -----------------------------------------------------
+
+function joinChannel(channel, agent) {
+  open().prepare('insert or ignore into channel_members (channel, agent, joined_at) values (?, ?, ?)')
+    .run(String(channel), String(agent), now());
+  return true;
+}
+const leaveChannel = (channel, agent) => open()
+  .prepare('delete from channel_members where channel = ? and agent = ?').run(String(channel), String(agent)).changes > 0;
+const channelMembers = (channel) => open()
+  .prepare('select agent, joined_at from channel_members where channel = ? order by joined_at').all(String(channel));
+const channelsFor = (agent) => open()
+  .prepare('select channel from channel_members where agent = ?').all(String(agent)).map((r) => r.channel);
+
+// --- notes ------------------------------------------------------------------
+
+function writeNote({ title, body, author }) {
+  const ts = now();
+  // Title is the key: writing the same title revises that note rather than
+  // accumulating near-duplicates.
+  open().prepare(`
+    insert into notes (title, body, author, created_at, updated_at) values (?, ?, ?, ?, ?)
+    on conflict(title) do update set body = excluded.body, author = excluded.author, updated_at = excluded.updated_at
+  `).run(String(title), String(body || ''), String(author || 'system'), ts, ts);
+  return getNote(title);
+}
+const getNote = (title) => open().prepare('select * from notes where title = ?').get(String(title)) || null;
+const listNotes = (limit = 100) => open()
+  .prepare('select * from notes order by updated_at desc limit ?').all(Math.min(Number(limit) || 100, 500));
+const deleteNote = (title) => open().prepare('delete from notes where title = ?').run(String(title)).changes > 0;
+
 function close() { if (db) { db.close(); db = null; } }
 
 module.exports = {
@@ -271,4 +390,7 @@ module.exports = {
   createTask, getTask, claimTask, completeTask, listTasks, taskForSession,
   createApproval, getApproval, decideApproval, listApprovals,
   appendAudit, readAudit,
+  createResearch, getResearch, addSource, finishResearch, setResearchSession, listResearch,
+  joinChannel, leaveChannel, channelMembers, channelsFor,
+  writeNote, getNote, listNotes, deleteNote,
 };

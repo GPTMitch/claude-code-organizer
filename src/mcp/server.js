@@ -484,6 +484,129 @@ const TOOLS = [
     },
   },
   {
+    name: 'research_note',
+    description:
+      'Record one finding while researching, WITH the url you found it on. Call this as you read, not at the '
+      + 'end — a source list assembled afterwards is a plausible-looking list, not evidence, and if you stop '
+      + 'early the notes you already took still have value. One finding per call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: 'The research job id you were given.' },
+        note: { type: 'string', description: 'What you found, in your own words. Include the number or quote that matters.' },
+        url: { type: 'string', description: 'Where you read it. A search-results page is not a source.' },
+        title: { type: 'string', description: 'Page or document title.' },
+      },
+      required: ['id', 'note'],
+    },
+    run: async (a) => {
+      await api('/research/note', { id: a.id, note: a.note, url: a.url, title: a.title });
+      return text(`status: noted for research #${a.id}`);
+    },
+  },
+  {
+    name: 'research_finish',
+    description:
+      'Write the final answer for a research job and close it. Lead with the answer rather than the process, '
+      + 'and say plainly what you could NOT establish — a named gap is worth more than a confident guess. '
+      + 'Do not list your sources here; they are already recorded.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number' },
+        answer: { type: 'string' },
+        status: { type: 'string', enum: ['done', 'failed'], description: 'failed if you could not answer it at all.' },
+      },
+      required: ['id', 'answer'],
+    },
+    run: async (a) => {
+      const r = await api('/research/finish', { id: a.id, answer: a.answer, status: a.status || 'done' });
+      return text(r.research ? `status: research #${a.id} closed as ${r.research.status}` : `status: research #${a.id} was already closed`);
+    },
+  },
+  {
+    name: 'note_write',
+    description:
+      'Write a shared note that both you and Mitchell can read, and that survives this conversation. Use it for '
+      + 'things worth keeping where he might look for them — a summary, a decision, a list you are maintaining. '
+      + 'Writing the same title again revises that note rather than making a second one. '
+      + 'This is NOT for lessons about how you work — those go in `remember`.',
+    inputSchema: {
+      type: 'object',
+      properties: { title: { type: 'string' }, body: { type: 'string' } },
+      required: ['title', 'body'],
+    },
+    run: async (a) => {
+      const r = await api('/notes/write', { title: a.title, body: a.body });
+      return text(`status: saved note "${r.note.title}"`);
+    },
+  },
+  {
+    name: 'note_read',
+    description: 'Read a shared note by title, or list them all when no title is given.',
+    inputSchema: { type: 'object', properties: { title: { type: 'string' } } },
+    run: async (a) => {
+      if (a.title) {
+        const r = await api(`/notes/${encodeURIComponent(a.title)}`, null, 'GET');
+        return text(`# ${r.note.title}\n(by ${r.note.author})\n\n${r.note.body}`);
+      }
+      const r = await api('/notes', null, 'GET');
+      if (!r.notes.length) return text('status: no notes yet');
+      return text(r.notes.map((n) => `- ${n.title} (by ${n.author})`).join('\n'));
+    },
+  },
+  {
+    name: 'calendar_read',
+    description:
+      'Read Mitchell\'s upcoming calendar events. Use it to answer "when is he free" or to avoid proposing a time '
+      + 'he is already busy. Read-only — you cannot create or move anything.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        credential: { type: 'string', description: 'Google handle, e.g. google:agent' },
+        days: { type: 'number', description: 'How far ahead to look (default 7).' },
+      },
+      required: ['credential'],
+    },
+    run: async (a) => {
+      const r = await api('/calendar/upcoming', { credential: a.credential, days: a.days || 7 });
+      if (r.error) return text(`status: ${r.error}`, true);
+      if (!r.events.length) return text('status: nothing on the calendar in that window');
+      return text(r.events.map((e) => `${e.start}  ${e.summary}${e.location ? ` — ${e.location}` : ''}`).join('\n'));
+    },
+  },
+  {
+    name: 'my_work',
+    description:
+      'Look up what YOU have already done — research jobs you ran and notes you wrote. '
+      + 'Your memory does not carry between a research job and a conversation, so when you are asked about '
+      + 'something you may have looked into before, CHECK HERE FIRST rather than answering "I have not looked '
+      + 'into that". Saying you never did the work you did is worse than taking a second to check.',
+    inputSchema: {
+      type: 'object',
+      properties: { about: { type: 'string', description: 'Optional word to filter on, e.g. a topic or company.' } },
+    },
+    run: async (a) => {
+      const needle = String(a.about || '').toLowerCase();
+      const hit = (t) => !needle || String(t).toLowerCase().includes(needle);
+      const [{ research = [] }, { notes = [] }] = await Promise.all([
+        api('/research', null, 'GET'), api('/notes', null, 'GET'),
+      ]);
+      const mine = research.filter((r) => r.agent === AGENT && (hit(r.question) || hit(r.answer)));
+      const myNotes = notes.filter((n) => hit(n.title) || hit(n.body));
+      if (!mine.length && !myNotes.length) return text('status: nothing on record matching that');
+      const parts = [];
+      if (mine.length) {
+        parts.push('# Research you ran\n' + mine.map((r) =>
+          `- [${r.status}] ${r.question}\n  ${(r.answer || '(no answer written)').slice(0, 700)}`).join('\n'));
+      }
+      if (myNotes.length) {
+        parts.push('# Notes\n' + myNotes.map((n) => `- ${n.title}: ${n.body.slice(0, 300)}`).join('\n'));
+      }
+      return text(parts.join('\n\n'));
+    },
+  },
+  {
     name: 'whoami',
     description: 'Report who you are in the agency: your slug, role, workspace, email, capabilities and which credential handles you hold.',
     inputSchema: { type: 'object', properties: {} },

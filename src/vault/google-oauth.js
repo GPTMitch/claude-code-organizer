@@ -32,6 +32,10 @@ const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/gmail.send',
+  // Read-only calendar. An agent proposing a time Mitchell is already busy is
+  // worse than one that does not propose times at all. Deliberately not the
+  // read/write scope — nothing should be moving his meetings.
+  'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/userinfo.email',
 ];
 
