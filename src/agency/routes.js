@@ -21,6 +21,7 @@ const cdp = require('../browser/cdp');
 const gmail = require('../vault/gmail');
 const addr = require('../vault/addresses');
 const { maySendNow } = require('../vault/sending');
+const personality = require('../agents/personality');
 const fs = require('fs');
 const path = require('path');
 
@@ -151,7 +152,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses)(\/|$)/.test(p)) return false;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email|addresses|personality)(\/|$)/.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -390,6 +391,21 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
       }
 
       if (GET && p === '/addresses') return json(res, 200, { addresses: ledger.list(q('origin')) });
+
+      // --- personality ------------------------------------------------------
+      if (POST && p === '/personality/remember') {
+        if (!registry.loadAgent(body.agent)) return json(res, 400, { error: 'unknown agent' });
+        return json(res, 200, { lesson: personality.remember(body.agent, body) });
+      }
+      if (POST && p === '/personality/forget') {
+        return json(res, 200, { forgotten: personality.forget(body.agent, body.title) });
+      }
+      if (GET && p.startsWith('/personality/')) {
+        const slug = decodeURIComponent(p.slice('/personality/'.length));
+        const agent = registry.loadAgent(slug);
+        if (!agent) return json(res, 404, { error: 'unknown agent' });
+        return json(res, 200, { character: personality.readCharacter(agent), lessons: personality.listLessons(slug) });
+      }
 
       // --- email ------------------------------------------------------------
       //

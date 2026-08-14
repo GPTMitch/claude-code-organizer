@@ -448,6 +448,42 @@ const TOOLS = [
     },
   },
   {
+    name: 'remember',
+    description:
+      'Write down something you learned, so a future you starts with it. Use this when something worked, '
+      + 'failed, or turned out different from what you expected — not for facts you could look up again, and not '
+      + 'for what happened in this session. A good lesson is one sentence of what to DO differently plus why. '
+      + 'Writing the same title again replaces that lesson rather than adding a near-duplicate.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short, specific. This is the key — reuse it to revise a lesson.' },
+        body: { type: 'string', description: 'What to do differently, and why you now believe it.' },
+        weight: { type: 'number', description: '1-5. How load-bearing is this? Only a few things deserve 5 — that is what survives when there are more lessons than room.' },
+      },
+      required: ['title', 'body'],
+    },
+    run: async (a) => {
+      const r = await api('/personality/remember', { title: a.title, body: a.body, weight: a.weight });
+      return text(`status: remembered "${r.lesson.title}" (weight ${r.lesson.weight})`);
+    },
+  },
+  {
+    name: 'forget',
+    description:
+      'Delete one of your own lessons, by title. Use it when a lesson turned out to be wrong, or has stopped '
+      + 'earning its place. Pruning is part of the job — lessons you never revisit crowd out ones you need.',
+    inputSchema: {
+      type: 'object',
+      properties: { title: { type: 'string' } },
+      required: ['title'],
+    },
+    run: async (a) => {
+      const r = await api('/personality/forget', { title: a.title });
+      return text(r.forgotten ? `status: forgot "${a.title}"` : `status: no lesson titled "${a.title}"`);
+    },
+  },
+  {
     name: 'whoami',
     description: 'Report who you are in the agency: your slug, role, workspace, email, capabilities and which credential handles you hold.',
     inputSchema: { type: 'object', properties: {} },

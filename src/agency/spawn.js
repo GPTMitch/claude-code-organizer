@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const personality = require('../agents/personality');
 
 const MCP_SERVER = path.join(__dirname, '..', 'mcp', 'server.js');
 
@@ -38,7 +39,8 @@ const AGENCY_TOOLS = [
   'bus_post', 'bus_read',
   'task_create', 'task_list', 'task_claim', 'task_complete',
   'list_agents', 'spawn_agent',
-  'ask_human', 'secret_use', 'whoami',
+  'ask_human', 'secret_use', 'whoami', 'remember', 'forget',
+  'send_email', 'email_await', 'email_search',
   'browser_open', 'browser_snapshot', 'browser_click', 'browser_type',
 ].map((t) => `mcp__milo-agency__${t}`);
 
@@ -232,7 +234,10 @@ function buildAgentLaunch(agent, { cliKey, busUrl, tileId, taskId }) {
     // acceptEdits still prompts before MCP calls, so without this an agent
     // blocks on its own tooling. The broker remains the real gate.
     args.push('--allowedTools', AGENCY_TOOLS.join(','));
-    let prompt = systemPromptFor(agent);
+    // Who it is and what it has learned come FIRST, before the operating rules.
+    // An agent that reads its character after a wall of policy has already been
+    // told it is a policy engine.
+    let prompt = personality.promptFor(agent) + '\n\n---\n\n' + systemPromptFor(agent);
     if (agent.prompt) {
       try { prompt += '\n\n' + fs.readFileSync(agent.prompt, 'utf8'); }
       catch (_) { warnings.push(`prompt file ${agent.prompt} could not be read — using the base prompt only`); }
