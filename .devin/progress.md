@@ -43,3 +43,11 @@
   "database is locked" when two processes started at once.
 - `console.log(someNumber)` in a child process comes back wrapped in ANSI colour
   codes — string comparisons against it never match. Use String().
+- **Third measurement error of the night**, same shape as the other two: I read
+  `/email/search` for a `messages` key when the route returns `result`, and
+  concluded Gmail was broken. Before reporting a component broken from a probe,
+  check the probe against a known-good case. (Earlier: `grep -c` double-counting
+  node's failure lines; `console.log(number)` returning ANSI codes.)
+- The Calendar API is NOT enabled in Google Cloud project 57988867616. The token
+  now carries calendar.readonly, but the API itself must be switched on in the
+  console, which requires a password re-verification — Mitchell has to do that.
