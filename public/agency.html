@@ -1,0 +1,222 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Milo Agency</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root {
+    --bg:#0b0d10; --panel:#12161b; --line:#222a33; --ink:#e6edf3; --dim:#8b98a5;
+    --amber:#f0a020; --red:#e5534b; --green:#3fb950; --cyan:#39c5cf; --violet:#a371f7;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  header { display:flex; align-items:center; gap:16px; padding:12px 18px;
+           border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:5; }
+  h1 { font-size:14px; margin:0; letter-spacing:.14em; text-transform:uppercase; color:var(--dim); font-weight:600; }
+  .tabs { display:flex; gap:4px; margin-left:auto; flex-wrap:wrap; }
+  .tab { padding:5px 12px; border:1px solid var(--line); background:transparent; color:var(--dim);
+         border-radius:999px; cursor:pointer; font:inherit; }
+  .tab[aria-selected=true] { color:var(--ink); border-color:var(--cyan); }
+  .tab b { color:var(--amber); margin-left:6px; }
+  main { padding:18px; max-width:1100px; }
+  section[hidden] { display:none; }
+  .card { border:1px solid var(--line); background:var(--panel); border-radius:10px;
+          padding:14px 16px; margin-bottom:10px; }
+  .row { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+  .grow { flex:1; min-width:0; }
+  .dim { color:var(--dim); }
+  .tag { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); color:var(--dim); }
+  .tag.live { color:var(--green); border-color:var(--green); }
+  .tag.open { color:var(--cyan); border-color:var(--cyan); }
+  .tag.claimed { color:var(--amber); border-color:var(--amber); }
+  .tag.done { color:var(--green); border-color:var(--green); }
+  .tag.failed, .tag.denied { color:var(--red); border-color:var(--red); }
+  button.act { font:inherit; padding:6px 14px; border-radius:6px; cursor:pointer; border:1px solid; }
+  .approve { background:transparent; color:var(--green); border-color:var(--green); }
+  .deny { background:transparent; color:var(--red); border-color:var(--red); }
+  .approve:hover { background:rgba(63,185,80,.12); } .deny:hover { background:rgba(229,83,75,.12); }
+  pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; color:var(--dim); font-size:12px; }
+  .empty { color:var(--dim); padding:28px; text-align:center; border:1px dashed var(--line); border-radius:10px; }
+  .who { color:var(--violet); }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  td { padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  td:first-child { color:var(--dim); white-space:nowrap; }
+  .alert { border-color:var(--red); }
+</style>
+
+<header>
+  <h1>Milo Agency</h1>
+  <div class="tabs" id="tabs"></div>
+</header>
+
+<main>
+  <section id="view-approvals"></section>
+  <section id="view-roster" hidden></section>
+  <section id="view-tasks" hidden></section>
+  <section id="view-bus" hidden></section>
+  <section id="view-audit" hidden></section>
+</main>
+
+<script>
+// The wall answers "which session needs me". This answers "what are my agents
+// doing, and what are they waiting on me for" — approvals first, because a
+// blocked agent is the only thing here that is actually costing time.
+const VIEWS = [
+  { id:'approvals', label:'Waiting on you' },
+  { id:'roster',    label:'Agents' },
+  { id:'tasks',     label:'Work' },
+  { id:'bus',       label:'Channel' },
+  { id:'audit',     label:'Credential use' },
+];
+let active = 'approvals';
+let pendingCount = 0;
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago = (ms) => {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+};
+const get = (p) => fetch(p).then((r) => r.json()).catch(() => ({}));
+
+function renderTabs() {
+  $('#tabs').innerHTML = VIEWS.map((v) =>
+    `<button class="tab" role="tab" data-id="${v.id}" aria-selected="${v.id === active}">${v.label}` +
+    (v.id === 'approvals' && pendingCount ? `<b>${pendingCount}</b>` : '') + '</button>').join('');
+  for (const b of document.querySelectorAll('.tab')) {
+    b.onclick = () => { active = b.dataset.id; renderTabs(); showView(); refresh(); };
+  }
+}
+function showView() {
+  for (const v of VIEWS) $('#view-' + v.id).hidden = v.id !== active;
+}
+
+// --- views ------------------------------------------------------------------
+
+async function drawApprovals() {
+  const { approvals = [] } = await get('/approvals?status=pending');
+  pendingCount = approvals.length;
+  renderTabs();
+  $('#view-approvals').innerHTML = approvals.length ? approvals.map((a) => `
+    <div class="card alert">
+      <div class="row">
+        <div class="grow">
+          <span class="who">${esc(a.agent)}</span>
+          <span class="dim">wants to</span> <b>${esc(a.action)}</b>
+          ${a.credential ? `<span class="tag">${esc(a.credential)}</span>` : ''}
+          <span class="dim">· ${ago(a.created_at)}</span>
+          <pre>${esc(JSON.stringify(a.detail, null, 2))}</pre>
+        </div>
+        <button class="act approve" data-id="${a.id}" data-ok="1">Approve</button>
+        <button class="act deny" data-id="${a.id}" data-ok="0">Deny</button>
+      </div>
+    </div>`).join('')
+    : '<div class="empty">Nothing is waiting on you.</div>';
+
+  for (const b of $('#view-approvals').querySelectorAll('button.act')) {
+    b.onclick = async () => {
+      for (const x of $('#view-approvals').querySelectorAll('button.act')) x.disabled = true;
+      await fetch('/approvals/decide', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: Number(b.dataset.id), approve: b.dataset.ok === '1' }),
+      });
+      refresh();
+    };
+  }
+}
+
+async function drawRoster() {
+  const { agents = [] } = await get('/agents');
+  $('#view-roster').innerHTML = agents.length ? agents.map((a) => `
+    <div class="card">
+      <div class="row">
+        <div class="grow">
+          <span class="who">${esc(a.name)}</span> <span class="dim">${esc(a.slug)}</span>
+          ${a.live ? '<span class="tag live">running</span>' : ''}
+          <div class="dim">${esc(a.role || '')}</div>
+        </div>
+        <span class="tag">${esc(a.cli)}${a.model ? ' · ' + esc(a.model) : ''}</span>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span class="dim">can:</span> ${a.capabilities.map((c) => `<span class="tag">${esc(c)}</span>`).join(' ') || '<span class="dim">—</span>'}
+      </div>
+      <div class="row" style="margin-top:6px">
+        <span class="dim">credentials:</span>
+        ${a.credentials.length
+          ? a.credentials.map((c) => `<span class="tag${c.present ? '' : ' failed'}">${esc(c.handle)}${c.present ? '' : ' — missing from vault'}</span>`).join(' ')
+          : '<span class="dim">none</span>'}
+      </div>
+      ${a.problems && a.problems.length ? `<pre>manifest problems: ${esc(a.problems.join('; '))}</pre>` : ''}
+    </div>`).join('')
+    : '<div class="empty">No agents yet. POST one to /agents.</div>';
+}
+
+async function drawTasks() {
+  const { tasks = [] } = await get('/bus/tasks');
+  $('#view-tasks').innerHTML = tasks.length ? tasks.map((t) => `
+    <div class="card">
+      <div class="row">
+        <span class="tag ${esc(t.status)}">${esc(t.status)}</span>
+        <div class="grow"><b>${esc(t.title)}</b>
+          <span class="dim">#${t.id}${t.assignee ? ' · ' + esc(t.assignee) : ' · unassigned'}
+          · created by ${esc(t.created_by)} · ${ago(t.created_at)}</span></div>
+      </div>
+      <pre>${esc(t.brief)}</pre>
+      ${t.result ? `<pre style="color:var(--green)">result: ${esc(t.result)}</pre>` : ''}
+    </div>`).join('')
+    : '<div class="empty">No work on the queue.</div>';
+}
+
+async function drawBus() {
+  const { events = [] } = await get('/bus/read?channel=dispatch&limit=100');
+  $('#view-bus').innerHTML = events.length
+    ? '<div class="card"><table>' + events.slice().reverse().map((e) => `
+        <tr><td>${ago(e.ts)}</td>
+            <td class="who">${esc(e.author)}</td>
+            <td>${e.kind === 'message' ? '' : `<span class="tag">${esc(e.kind)}</span> `}
+                ${esc(e.body.text ?? JSON.stringify(e.body))}</td></tr>`).join('') + '</table></div>'
+    : '<div class="empty">Nothing on #dispatch yet.</div>';
+}
+
+async function drawAudit() {
+  const { audit = [] } = await get('/audit?limit=100');
+  $('#view-audit').innerHTML = audit.length
+    ? '<div class="card"><table>' + audit.map((r) => `
+        <tr><td>${ago(r.ts)}</td>
+            <td class="who">${esc(r.agent)}</td>
+            <td>${esc(r.action)}</td>
+            <td>${esc(r.credential || '')}</td>
+            <td><span class="tag ${r.outcome === 'denied' ? 'failed' : r.outcome === 'allowed' || r.outcome === 'approved' ? 'done' : ''}">${esc(r.outcome)}</span></td>
+        </tr>`).join('') + '</table></div>'
+    : '<div class="empty">No credential use recorded.</div>';
+}
+
+const DRAW = { approvals: drawApprovals, roster: drawRoster, tasks: drawTasks, bus: drawBus, audit: drawAudit };
+
+async function refresh() {
+  // The pending count rides on the tab whatever view is open, so a blocked
+  // agent is visible without having to be on the approvals tab.
+  if (active !== 'approvals') {
+    const { approvals = [] } = await get('/approvals?status=pending');
+    pendingCount = approvals.length;
+    renderTabs();
+  }
+  await DRAW[active]();
+}
+
+renderTabs(); showView(); refresh();
+setInterval(refresh, 3000);
+
+// Live nudge: the server broadcasts on every agency change, so the page reacts
+// immediately instead of waiting out the poll.
+try {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = (m) => {
+    const t = JSON.parse(m.data).t;
+    if (['approval', 'approvals_changed', 'tasks_changed', 'agents_changed', 'bus'].includes(t)) refresh();
+  };
+} catch (_) { /* polling still covers it */ }
+</script>

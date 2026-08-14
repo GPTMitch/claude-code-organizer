@@ -1,0 +1,328 @@
+'use strict';
+// ---------------------------------------------------------------------------
+// Agency HTTP surface — everything agents and the wall UI talk to.
+// ---------------------------------------------------------------------------
+//
+// One handler, mounted ahead of the Organizer's static-file fallback. Returns
+// true when it handled the request so server.js needs a single line.
+//
+// ON SIGNATURES, honestly: every event is signed with the author agent's key,
+// which makes the log TAMPER-EVIDENT — a row edited after the fact fails
+// verification. It does NOT prevent one agent impersonating another: on this
+// Mac every agent runs as the same uid and can read any key file. That property
+// only becomes real when agents move to separate users or hosts, which the
+// design allows. Do not describe this as isolation.
+
+const registry = require('../agents/registry');
+const db = require('../bus/db');
+const { createBroker } = require('../vault/broker');
+const keychain = require('../vault/keychain');
+const cdp = require('../browser/cdp');
+
+function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, spawnAgent }) {
+  registry.ensureMiloHome();
+  db.open();
+
+  // A pending approval turns the agent's tile red, which reuses the wall's
+  // existing attention path — including Mitchell's CCO_NOTIFY_CMD iMessage
+  // hook — instead of inventing a second notification system.
+  function notify(approval, agent) {
+    broadcast({ t: 'approval', approval });
+    const s = approval.session_id && sessions.get(approval.session_id);
+    if (s) setStatus(s, 'attention', true);
+    else if (typeof notifyExternal === 'function') {
+      notifyExternal({ id: approval.agent, name: agent.name, cwd: agent.workspace }, 'attention');
+    }
+  }
+
+  const broker = createBroker({ db, registry, notify });
+
+  // --- helpers --------------------------------------------------------------
+
+  // Returns true so every route can `return json(...)` — the handler's contract
+  // is "true means handled", and a route that forgets it falls through to the
+  // static-file handler and 404s instead of erroring visibly.
+  const json = (res, code, body) => {
+    res.writeHead(code, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+    return true;
+  };
+
+  function readBody(req) {
+    return new Promise((resolve) => {
+      let body = '';
+      req.on('data', (c) => { body += c; if (body.length > 4e6) req.destroy(); });
+      req.on('end', () => { try { resolve(JSON.parse(body || '{}')); } catch (_) { resolve({}); } });
+    });
+  }
+
+  /** Sign an event body so the log is tamper-evident. Never fatal. */
+  function sign(slug, payload) {
+    try {
+      registry.ensureKeypair(slug);
+      return registry.signEvent(slug, payload);
+    } catch (_) { return null; }
+  }
+
+  // --- browser sessions -----------------------------------------------------
+  //
+  // One live CDP page per agent, reused across calls so a login, a cookie
+  // banner and a multi-step form all happen in the same tab — which is the
+  // whole point of a persistent profile.
+  const pages = new Map();      // slug -> Page
+  const sessionUrl = new Map(); // slug -> last known URL, so an interaction is
+                                // judged against the origin it actually targets
+
+  async function pageFor(agent) {
+    const existing = pages.get(agent.slug);
+    if (existing && existing.ws.readyState === 1) return existing;
+    const { port } = await cdp.ensureChrome(agent);
+    const page = await cdp.Page.attach(port);
+    page.ws.on('close', () => { if (pages.get(agent.slug) === page) pages.delete(agent.slug); });
+    pages.set(agent.slug, page);
+    return page;
+  }
+
+  async function runBrowser(agent, verb, body) {
+    const page = await pageFor(agent);
+    switch (verb) {
+      case 'open':       return cdp.navigate(page, body.url);
+      case 'snapshot':   return cdp.snapshot(page);
+      case 'screenshot': return { png: await cdp.screenshot(page) };
+      case 'click':      return cdp.click(page, body.ref);
+      case 'type':       return cdp.type(page, body.ref, body.value, { submit: !!body.submit });
+      default: throw new Error(`unknown browser verb: ${verb}`);
+    }
+  }
+
+  /**
+   * Close every agent browser gracefully.
+   *
+   * Chrome writes cookies to SQLite lazily. A force-kill shortly after a login
+   * loses it — verified: a SIGTERM'd instance came back with no cookie, while a
+   * Browser.close survived a full restart. Since a manual Google login is a
+   * once-ever human step, losing it to an unclean shutdown is expensive, so the
+   * Organizer asks Chrome to shut down properly on its way out.
+   */
+  async function closeBrowsers() {
+    for (const [slug, page] of pages) {
+      try { await page.send('Browser.close', {}, 3000); } catch (_) { /* already gone */ }
+      try { page.close(); } catch (_) {}
+      pages.delete(slug);
+    }
+  }
+
+  function postEvent({ channel, author, kind, body, ref }) {
+    const payload = { channel, author, kind, body };
+    const event = db.appendEvent({ ...payload, ref, sig: sign(author, payload) });
+    broadcast({ t: 'bus', event });
+    return event;
+  }
+
+  // --- routes ---------------------------------------------------------------
+
+  const handleAgency = async function handleAgency(req, res, url) {
+    const p = url.pathname;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser)(\/|$)/.test(p)) return false;
+
+    const GET = req.method === 'GET';
+    const POST = req.method === 'POST';
+    const body = POST ? await readBody(req) : {};
+    const q = (k) => url.searchParams.get(k) || undefined;
+
+    try {
+      // --- agents -----------------------------------------------------------
+      if (GET && p === '/agents') {
+        return json(res, 200, {
+          agents: registry.listAgents().map((a) => ({
+            ...a,
+            credentials: a.credentials.map((h) => ({ handle: h, present: keychain.has(h) })),
+            live: [...sessions.values()].some((s) => s.agent === a.slug && !s.exited),
+          })),
+        });
+      }
+
+      if (GET && p.startsWith('/agents/')) {
+        const agent = registry.loadAgent(decodeURIComponent(p.slice('/agents/'.length)));
+        if (!agent) return json(res, 404, { error: 'unknown agent' });
+        return json(res, 200, { agent: { ...agent, credentials: broker.handlesFor(agent.slug) } });
+      }
+
+      if (POST && p === '/agents') {
+        const agent = registry.saveAgent(body);
+        broadcast({ t: 'agents_changed' });
+        return json(res, 200, { agent });
+      }
+
+      // Start a worker. The capacity guard lives in the Organizer, so a refusal
+      // here means the machine said no — the caller must not retry in a loop.
+      if (POST && p === '/agents/spawn') {
+        if (typeof spawnAgent !== 'function') return json(res, 501, { error: 'spawning is not wired up' });
+        const target = registry.loadAgent(body.slug);
+        if (!target) return json(res, 400, { error: `unknown agent: ${body.slug}` });
+        const session = spawnAgent(target.slug, body.name || target.name, body.taskId);
+        if (!session) return json(res, 429, { error: 'refused — capacity limit or spawn failure (see the wall for the reason)' });
+        if (body.taskId) {
+          postEvent({
+            channel: 'dispatch', author: body.agent || 'system', kind: 'agent_spawned',
+            body: { slug: target.slug, sessionId: session.id, taskId: body.taskId }, ref: String(body.taskId),
+          });
+        }
+        return json(res, 200, { session });
+      }
+
+      // --- bus --------------------------------------------------------------
+      if (POST && p === '/bus/post') {
+        if (!body.agent) return json(res, 400, { error: 'agent is required' });
+        const event = postEvent({
+          channel: body.channel || 'dispatch', author: body.agent,
+          kind: body.kind || 'message', body: body.body || {},
+        });
+        return json(res, 200, { event });
+      }
+
+      if (GET && p === '/bus/read') {
+        return json(res, 200, {
+          events: db.readEvents({ channel: q('channel'), since: Number(q('since') || 0), limit: Number(q('limit') || 50) }),
+        });
+      }
+
+      if (GET && p === '/channels') return json(res, 200, { channels: db.listChannels() });
+
+      if (POST && p === '/bus/task') {
+        const task = db.createTask({
+          channel: body.channel, title: body.title, brief: body.brief,
+          assignee: body.assignee, createdBy: body.agent || 'system',
+        });
+        postEvent({ channel: task.channel, author: body.agent || 'system', kind: 'task_created', body: { taskId: task.id, title: task.title }, ref: String(task.id) });
+        broadcast({ t: 'tasks_changed' });
+        return json(res, 200, { task });
+      }
+
+      if (GET && p === '/bus/tasks') {
+        return json(res, 200, { tasks: db.listTasks({ status: q('status'), assignee: q('assignee'), channel: q('channel') }) });
+      }
+
+      if (POST && p === '/bus/claim') {
+        const task = db.claimTask(body.taskId, body.agent, body.sessionId);
+        if (task) {
+          postEvent({ channel: task.channel, author: body.agent, kind: 'task_claimed', body: { taskId: task.id }, ref: String(task.id) });
+          broadcast({ t: 'tasks_changed' });
+        }
+        return json(res, 200, { task });
+      }
+
+      if (POST && p === '/bus/complete') {
+        const task = db.completeTask(body.taskId, { status: body.status, result: body.result });
+        if (task) {
+          postEvent({ channel: task.channel, author: body.agent || 'system', kind: 'task_done', body: { taskId: task.id, status: task.status, result: task.result }, ref: String(task.id) });
+          broadcast({ t: 'tasks_changed' });
+        }
+        return json(res, 200, { task });
+      }
+
+      // --- broker -----------------------------------------------------------
+      if (POST && p === '/broker/request') {
+        const decision = broker.request({
+          agent: body.agent, action: body.action, credential: body.credential,
+          detail: body.detail || {}, sessionId: body.sessionId,
+        });
+        if (decision.outcome !== 'pending') return json(res, 200, decision);
+
+        // Hold the connection until Mitchell decides. The agent's tool call
+        // simply blocks, which is what makes "write on approval" usable rather
+        // than a polling loop the model has to be told to run.
+        const row = await broker.awaitDecision(decision.approvalId);
+        broadcast({ t: 'approvals_changed' });
+        return json(res, 200, {
+          outcome: row && row.status === 'approved' ? 'approved'
+            : row && row.status === 'expired' ? 'expired' : 'denied',
+          reason: row && row.reason,
+          approvalId: decision.approvalId,
+        });
+      }
+
+      if (POST && p === '/broker/ask') {
+        // A question is not a credential action, so it skips the ACL and goes
+        // straight to the queue — but it uses the same approval row, so it
+        // shows up in one place with everything else waiting on him.
+        const agent = registry.loadAgent(body.agent);
+        if (!agent) return json(res, 400, { error: 'unknown agent' });
+        const approval = db.createApproval({
+          agent: agent.slug, action: 'human.question',
+          detail: { question: body.question, detail: body.detail }, sessionId: body.sessionId,
+        });
+        notify(approval, agent);
+        const row = await broker.awaitDecision(approval.id);
+        broadcast({ t: 'approvals_changed' });
+        return json(res, 200, { status: row ? row.status : 'expired', reason: row && row.reason });
+      }
+
+      // --- browser ----------------------------------------------------------
+      //
+      // Every browser call goes through the broker first, so navigation is a
+      // read that runs, and interaction is a write that asks — scoped to one
+      // origin for a window, because confirming every keystroke is a model
+      // nobody would actually use.
+      if (POST && p.startsWith('/browser/')) {
+        const verb = p.slice('/browser/'.length);
+        const agent = registry.loadAgent(body.agent);
+        if (!agent) return json(res, 400, { error: 'unknown agent' });
+
+        const READ_VERBS = { open: 'browser.navigate', snapshot: 'browser.snapshot', screenshot: 'browser.screenshot' };
+        const action = READ_VERBS[verb] || 'browser.interact';
+        const decision = broker.request({
+          agent: agent.slug, action,
+          detail: { url: body.url || sessionUrl.get(agent.slug) || '', ref: body.ref, verb },
+          sessionId: body.sessionId,
+        });
+        if (decision.outcome === 'denied') return json(res, 403, { error: decision.reason });
+        if (decision.outcome === 'pending') {
+          const row = await broker.awaitDecision(decision.approvalId);
+          broadcast({ t: 'approvals_changed' });
+          if (!row || row.status !== 'approved') {
+            return json(res, 403, { error: row && row.status === 'expired' ? 'no decision within the approval window' : `declined${row && row.reason ? `: ${row.reason}` : ''}` });
+          }
+        }
+
+        try {
+          const result = await runBrowser(agent, verb, body);
+          if (result && result.url) sessionUrl.set(agent.slug, result.url);
+          return json(res, 200, result);
+        } catch (err) {
+          return json(res, 500, { error: String(err.message || err) });
+        }
+      }
+
+      // --- approvals --------------------------------------------------------
+      if (GET && p === '/approvals') {
+        return json(res, 200, { approvals: db.listApprovals({ status: q('status') || 'pending' }) });
+      }
+
+      if (POST && p === '/approvals/decide') {
+        const row = broker.decide(body.id, body.approve ? 'approved' : 'denied', {
+          decidedBy: 'mitchell', reason: body.reason || '',
+        });
+        if (!row) return json(res, 409, { error: 'already decided' });
+        const s = row.session_id && sessions.get(row.session_id);
+        if (s && s.status === 'attention') setStatus(s, 'working', true);
+        broadcast({ t: 'approvals_changed' });
+        return json(res, 200, { approval: row });
+      }
+
+      // --- audit ------------------------------------------------------------
+      if (GET && p === '/audit') {
+        return json(res, 200, { audit: db.readAudit({ agent: q('agent'), limit: Number(q('limit') || 200) }) });
+      }
+
+      return json(res, 404, { error: 'not found' });
+    } catch (err) {
+      return json(res, 500, { error: String(err.message || err) });
+    }
+  };
+
+  handleAgency.closeBrowsers = closeBrowsers;
+  return handleAgency;
+}
+
+module.exports = { createAgencyRoutes };

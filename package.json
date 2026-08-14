@@ -6,6 +6,7 @@
   "bin": { "cco": "server.js" },
   "scripts": {
     "start": "node server.js",
+    "test": "node --test tests/*.test.js",
     "install-hooks": "node install-hooks.js",
     "uninstall-hooks": "node install-hooks.js --uninstall"
   },

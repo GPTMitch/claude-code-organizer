@@ -73,13 +73,16 @@ function resolveCmd(cmd) {
 //   hooks: true  -> emits Claude Code HTTP status hooks (precise tile status);
 //                   others fall back to the client-side screen heuristic.
 //   defaultArgs  -> args always passed to that CLI.
-//   autoArgs     -> args that put the CLI in "auto mode" (auto-accept edits).
+//   autoArgs     -> args that put the CLI in "auto mode" (no permission prompts).
 //                   Applied to every new session unless CCO_AUTO_MODE=0. Only
 //                   set for CLIs whose auto flag we know, so we never spawn a
-//                   binary with a flag it doesn't understand.
+//                   binary with a flag it doesn't understand. NOTE: an explicit
+//                   --permission-mode flag OVERRIDES ~/.claude/settings.json's
+//                   permissions.defaultMode, so passing acceptEdits here would
+//                   silently downgrade the bypassPermissions default.
 const AUTO_MODE = process.env.CCO_AUTO_MODE !== '0';
 const CLI_DEFS = [
-  { key: 'claude', label: 'Claude Code', cmd: process.env.CCO_CLAUDE_CMD || 'claude', hooks: true,  defaultArgs: [], autoArgs: ['--permission-mode', 'acceptEdits'] },
+  { key: 'claude', label: 'Claude Code', cmd: process.env.CCO_CLAUDE_CMD || 'claude', hooks: true,  defaultArgs: [], autoArgs: ['--dangerously-skip-permissions'] },
   { key: 'codex',  label: 'Codex',       cmd: process.env.CCO_CODEX_CMD  || 'codex',  hooks: false, defaultArgs: [], autoArgs: [] },
   { key: 'gemini', label: 'Gemini CLI',  cmd: process.env.CCO_GEMINI_CMD || 'gemini', hooks: false, defaultArgs: [], autoArgs: [] },
 ];
@@ -110,6 +113,12 @@ const SCROLLBACK_LIMIT = 200 * 1024; // bytes of recent output kept per session 
 const CC_NESTING_VARS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION',
   'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ID'];
 
+// The agency layer: durable agent identity, the shared bus, and the guard that
+// keeps this 8 GB machine out of swap.
+const agentRegistry = require('./src/agents/registry');
+const agencyDb = require('./src/bus/db');
+const { buildAgentLaunch, checkCapacity } = require('./src/agency/spawn');
+
 /** @type {Map<string, Session>} */
 const sessions = new Map();
 /** @type {Set<import('ws').WebSocket>} */
@@ -122,17 +131,42 @@ const newId = () => `s${idCounter++}_${Date.now().toString(36)}`;
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
-function createSession({ name, cwd, args, cli }) {
+function createSession({ name, cwd, args, cli, agent: agentSlug }) {
   const id = newId();
   const home = os.homedir();
-  let workdir = (cwd && cwd.trim()) || home;
+
+  // An agent-backed tile takes its model, prompt, workspace and MCP wiring from
+  // the manifest — the durable identity — rather than from whatever was typed
+  // into the New-session dialog.
+  let agent = null;
+  let launch = null;
+  if (agentSlug) {
+    agent = agentRegistry.loadAgent(agentSlug);
+    if (!agent) {
+      broadcast({ t: 'spawn_error', message: `Unknown agent "${agentSlug}".` });
+      return null;
+    }
+    const live = [...sessions.values()].filter((s) => s.agent && !s.exited).length;
+    const capacity = checkCapacity(live);
+    if (!capacity.ok) {
+      broadcast({ t: 'spawn_error', message: `Cannot start ${agent.name}: ${capacity.reason}` });
+      return null;
+    }
+  }
+
+  let workdir = (agent && agent.workspace) || (cwd && cwd.trim()) || home;
   workdir = workdir.replace(/^~(?=$|\/)/, home);
   if (!fs.existsSync(workdir)) workdir = home;
 
-  const def = resolveCli(cli);
+  const def = resolveCli((agent && agent.cli) || cli);
   if (!def) {
     broadcast({ t: 'spawn_error', message: `CLI "${cli || DEFAULT_CLI}" is not installed or not on PATH.` });
     return null;
+  }
+
+  if (agent) {
+    launch = buildAgentLaunch(agent, { cliKey: def.key, busUrl: `http://127.0.0.1:${PORT}`, tileId: id });
+    for (const w of launch.warnings) broadcast({ t: 'spawn_error', message: `${agent.name}: ${w}` });
   }
 
   const env = Object.assign({}, process.env, {
@@ -142,13 +176,16 @@ function createSession({ name, cwd, args, cli }) {
     CCO_TILE_ID: id,
     CCO_HOOK_URL: `http://127.0.0.1:${PORT}/hook`,
     FORCE_COLOR: '3',
-  });
+  }, (launch && launch.env) || {});
   // Boot as a real top-level CLI session, not a nested child (see CC_NESTING_VARS).
   for (const k of CC_NESTING_VARS) delete env[k];
 
   const extraArgs = [
     ...(def.defaultArgs || []),
-    ...(AUTO_MODE ? (def.autoArgs || []) : []),
+    // An agent's permission posture comes from its manifest, so AUTO_MODE's
+    // blanket --dangerously-skip-permissions must not be layered on top of it.
+    ...(AUTO_MODE && !agent ? (def.autoArgs || []) : []),
+    ...((launch && launch.args) || []),
     ...(Array.isArray(args) ? args : []),
   ];
   let term;
@@ -167,9 +204,10 @@ function createSession({ name, cwd, args, cli }) {
 
   const session = {
     id,
-    name: name && name.trim() ? name.trim() : `Session ${idCounter - 1}`,
+    name: name && name.trim() ? name.trim() : (agent ? agent.name : `Session ${idCounter - 1}`),
     cwd: workdir,
     cli: def.key,
+    agent: agent ? agent.slug : null,
     pty: term,
     status: 'starting',
     statusFromHook: false,
@@ -201,12 +239,66 @@ function createSession({ name, cwd, args, cli }) {
   return session;
 }
 
+/**
+ * Tell a freshly spawned worker which task it owns.
+ *
+ * Without this the loop has a hole that looks like success: the dispatcher
+ * creates the task, the worker process really starts, the bus records the
+ * spawn — and the task sits `open` forever, because the tile boots to an empty
+ * prompt and nobody ever told it what to do. Spawning an agent and assigning it
+ * work are two different things.
+ *
+ * The CLI needs a moment before it will accept input, so wait for it to produce
+ * output (it has drawn its prompt) and then settle briefly. Fires at most once.
+ */
+function handOffTask(session, taskId) {
+  let sent = false;
+  const deliver = () => {
+    if (sent || session.exited) return;
+    sent = true;
+    session.pty.write(
+      `Your task is #${taskId}. Claim it with task_claim, read the brief it returns, `
+      + `do the work, then report the result with task_complete. `
+      + `Post anything the other agents need to #dispatch as you go.`
+    );
+    // Enter goes in a SEPARATE write. A single burst ending in \r is handled as
+    // a paste by the CLI's input widget, so the newline lands inside the text
+    // box and the instruction sits there unsubmitted — the tile looks like it
+    // received the work and silently never starts it.
+    setTimeout(() => { if (!session.exited) session.pty.write('\r'); }, 600);
+  };
+  const sub = session.pty.onData(() => {
+    if (sub && sub.dispose) sub.dispose();
+    setTimeout(deliver, 2500);
+  });
+  // Backstop: if the CLI prints nothing at all, still hand off rather than
+  // leaving a worker idling next to a task that will never be claimed.
+  setTimeout(deliver, 15000);
+}
+
+// An agent session went idle while still holding a claimed task. Record it on
+// the bus; never fabricate a completion. Best-effort — a bus failure must not
+// disturb the wall.
+function noteStalledTask(session) {
+  if (!session.agent) return;
+  try {
+    const task = agencyDb.taskForSession(session.id);
+    if (!task) return;
+    const event = agencyDb.appendEvent({
+      channel: task.channel, author: session.agent, kind: 'task_stalled',
+      body: { taskId: task.id, title: task.title, note: 'agent went idle without reporting this task complete' },
+      ref: String(task.id),
+    });
+    broadcast({ t: 'bus', event });
+  } catch (_) { /* ignore */ }
+}
+
 // Persist the current live tiles (name + cwd) so the wall can be rebuilt after
 // a restart. Best-effort: failures here must never disrupt a session.
 function saveLayout() {
   try {
     const list = [];
-    for (const s of sessions.values()) if (!s.exited) list.push({ name: s.name, cwd: s.cwd, cli: s.cli });
+    for (const s of sessions.values()) if (!s.exited) list.push({ name: s.name, cwd: s.cwd, cli: s.cli, agent: s.agent || null });
     fs.mkdirSync(path.dirname(LAYOUT_FILE), { recursive: true });
     fs.writeFileSync(LAYOUT_FILE, JSON.stringify({ savedAt: new Date().toISOString(), sessions: list }, null, 2));
   } catch (_) {}
@@ -301,7 +393,7 @@ function statusFromHookEvent(event) {
 // ---------------------------------------------------------------------------
 
 function publicSession(s) {
-  return { id: s.id, name: s.name, cwd: s.cwd, cli: s.cli, status: s.status, cols: s.cols, rows: s.rows, exited: s.exited };
+  return { id: s.id, name: s.name, cwd: s.cwd, cli: s.cli, agent: s.agent || null, status: s.status, cols: s.cols, rows: s.rows, exited: s.exited };
 }
 
 function send(ws, obj) {
@@ -865,8 +957,33 @@ async function applyConfigAction(body) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 
+// The agency layer (agents, bus, tasks, approvals, credential broker) owns its
+// own routes. It gets the session map and the wall's status/broadcast functions
+// so a pending approval flips the agent's tile red through the SAME path as any
+// other attention state — including the CCO_NOTIFY_CMD iMessage hook.
+const { createAgencyRoutes } = require('./src/agency/routes');
+const handleAgency = createAgencyRoutes({
+  sessions, setStatus, broadcast, notifyExternal,
+  // Spawning is the Organizer's job, not the agency module's — it owns the PTY
+  // table and the capacity guard. Passed in so an agent can start a worker.
+  spawnAgent: (slug, name, taskId) => {
+    const s = createSession({ agent: slug, name });
+    if (s && taskId) handOffTask(s, taskId);
+    return s ? publicSession(s) : null;
+  },
+});
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
+
+  // Returns true when it handled the request; anything else falls through.
+  if (/^\/(agents|bus|broker|approvals|audit|channels|browser)(\/|$)/.test(url.pathname)) {
+    handleAgency(req, res, url).catch((err) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: String(err.message || err) }));
+    });
+    return;
+  }
 
   // Native macOS folder picker. The browser can't hand JS an absolute path, so
   // we pop a real Finder "choose folder" dialog on the machine running the server
@@ -1005,6 +1122,12 @@ const server = http.createServer((req, res) => {
         // A Stop after real work means "done — review me", not plain idle.
         if (status === 'idle' && event === 'Stop' && s.didWork) { status = 'review'; s.didWork = false; }
         if (status) setStatus(s, status, true);
+        // The join: an agent that goes idle still holding a claimed task has
+        // stopped without reporting. Say so on the bus — but do NOT mark the
+        // task done. Inventing a result for work nobody reported is exactly the
+        // failure this whole design exists to avoid; leave it claimed so the
+        // requesting agent (and Mitchell) can see it stalled.
+        if (status === 'review' || status === 'idle') noteStalledTask(s);
       }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"continue":true}');
@@ -1027,6 +1150,20 @@ const server = http.createServer((req, res) => {
 // WebSocket server
 // ---------------------------------------------------------------------------
 
+// Chrome flushes cookies to disk lazily, so a hard kill can lose a login that
+// took a human to perform. Ask the agent browsers to shut down properly.
+let shuttingDown = false;
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    if (shuttingDown) process.exit(0);
+    shuttingDown = true;
+    Promise.resolve(handleAgency.closeBrowsers())
+      .catch(() => {})
+      .finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}
+
 const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (ws) => {
@@ -1044,7 +1181,7 @@ wss.on('connection', (ws) => {
     const s = msg.id ? sessions.get(msg.id) : null;
     switch (msg.t) {
       case 'create':
-        createSession({ name: msg.name, cwd: msg.cwd, args: msg.args, cli: msg.cli });
+        createSession({ name: msg.name, cwd: msg.cwd, args: msg.args, cli: msg.cli, agent: msg.agent });
         break;
       case 'input':
         if (s && !s.exited) s.pty.write(msg.data);
