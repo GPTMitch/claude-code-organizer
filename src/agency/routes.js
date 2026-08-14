@@ -18,6 +18,22 @@ const db = require('../bus/db');
 const { createBroker } = require('../vault/broker');
 const keychain = require('../vault/keychain');
 const cdp = require('../browser/cdp');
+const gmail = require('../vault/gmail');
+const fs = require('fs');
+const path = require('path');
+
+/**
+ * The Google OAuth client, read fresh each call so reconnecting an account
+ * takes effect without restarting the Organizer.
+ */
+function googleClient() {
+  try {
+    const file = path.join(registry.MILO_HOME, 'google-client.json');
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const c = raw.installed || raw.web || raw;
+    return c.client_id ? c : null;
+  } catch (_) { return null; }
+}
 
 function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, spawnAgent }) {
   registry.ensureMiloHome();
@@ -123,7 +139,7 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
 
   const handleAgency = async function handleAgency(req, res, url) {
     const p = url.pathname;
-    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser)(\/|$)/.test(p)) return false;
+    if (!/^\/(agents|bus|broker|approvals|audit|channels|browser|email)(\/|$)/.test(p)) return false;
 
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
@@ -289,6 +305,38 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
           const result = await runBrowser(agent, verb, body);
           if (result && result.url) sessionUrl.set(agent.slug, result.url);
           return json(res, 200, result);
+        } catch (err) {
+          return json(res, 500, { error: String(err.message || err) });
+        }
+      }
+
+      // --- email ------------------------------------------------------------
+      //
+      // Reading is a read, so it runs. The access token is minted inside the
+      // broker's withSecret callback and never crosses back to the agent.
+      if (POST && p.startsWith('/email/')) {
+        const verb = p.slice('/email/'.length);
+        const action = verb === 'search' ? 'email.search' : verb === 'await' ? 'email.await' : `email.${verb}`;
+        const decision = broker.request({
+          agent: body.agent, action, credential: body.credential,
+          detail: { query: body.query }, sessionId: body.sessionId,
+        });
+        if (decision.outcome === 'denied') return json(res, 403, { error: decision.reason });
+        if (decision.outcome === 'pending') {
+          const row = await broker.awaitDecision(decision.approvalId);
+          broadcast({ t: 'approvals_changed' });
+          if (!row || row.status !== 'approved') return json(res, 403, { error: 'not approved' });
+        }
+
+        try {
+          const client = googleClient();
+          if (!client) return json(res, 400, { error: 'no Google client configured — run connect-gmail.js' });
+          const result = await broker.withSecret(body.agent, body.credential, async () => (
+            verb === 'await'
+              ? gmail.awaitMessage({ handle: body.credential, client, query: body.query, timeoutMs: Number(body.timeoutMs) || 180000 })
+              : gmail.search({ handle: body.credential, client, query: body.query, limit: Number(body.limit) || 5 })
+          ));
+          return json(res, 200, { result });
         } catch (err) {
           return json(res, 500, { error: String(err.message || err) });
         }
