@@ -25,18 +25,66 @@ const keychain = require('./keychain');
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 
-// Read + send. Read is what makes confirmation emails usable; send is gated by
-// the broker like any other write, so holding the scope is not permission to
-// use it. Deliberately NOT full `https://mail.google.com/` — that includes
-// permanent deletion, which no agent has a reason to hold.
+// What the agent's Google account is allowed to reach.
+//
+// Two things are worth being precise about, because they are easy to conflate
+// and the difference decides whether any of this works:
+//
+//   Enabling an API in the Cloud project makes the endpoint EXIST for the
+//   project. It grants the agent nothing. Access is decided entirely by the
+//   scopes on the token below — with 53 APIs enabled and these scopes absent,
+//   Drive answered "insufficient authentication scopes", which is correct.
+//
+//   Holding a write scope is still not permission to write. Every write goes
+//   through the broker and stops for Mitchell's approval (src/vault/classify.js).
+//   The scope is what makes an approval able to DO anything; the broker is what
+//   makes it wait. Granting only readonly scopes would mean "approve" could
+//   never actually send, file or schedule.
+//
+// This is the agent's OWN Google account, not Mitchell's — his working mailbox
+// and calendar live on owner@business.example and are not reachable
+// from here at all.
+//
+// Two deliberate omissions, both because the scope buys nothing an agent needs
+// and costs something it should never have:
+//   - `https://mail.google.com/` — includes permanent deletion.
+//   - `calendar` read/write — nothing should be moving anyone's meetings.
 const SCOPES = [
+  // identity
+  'https://www.googleapis.com/auth/userinfo.email',
+
+  // mail — read makes confirmation emails usable; send is broker-gated
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/gmail.send',
-  // Read-only calendar. An agent proposing a time Mitchell is already busy is
-  // worse than one that does not propose times at all. Deliberately not the
-  // read/write scope — nothing should be moving his meetings.
+  'https://www.googleapis.com/auth/gmail.labels',
+
+  // calendar — read only, on purpose
   'https://www.googleapis.com/auth/calendar.readonly',
-  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/calendar.events.readonly',
+
+  // files it can actually produce work in
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/documents',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/presentations',
+  'https://www.googleapis.com/auth/forms.body',
+  'https://www.googleapis.com/auth/drive.activity.readonly',
+
+  // its own work tracking and address book
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/contacts',
+  'https://www.googleapis.com/auth/directory.readonly',
+
+  // research and publishing surfaces
+  'https://www.googleapis.com/auth/photoslibrary.readonly',
+  'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/blogger',
+  'https://www.googleapis.com/auth/books',
+  'https://www.googleapis.com/auth/analytics.readonly',
+  'https://www.googleapis.com/auth/webmasters.readonly',
+
+  // the Cloud APIs enabled on the project (Vision, Storage, Vertex, Places…)
+  'https://www.googleapis.com/auth/cloud-platform',
 ];
 
 const b64url = (buf) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
