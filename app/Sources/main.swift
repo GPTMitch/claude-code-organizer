@@ -164,7 +164,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     @objc func reload() { web.reload() }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+    /// Closing the window does NOT quit.
+    ///
+    /// The app owns the backend, and the backend is what runs scheduled work and
+    /// keeps agents reachable. If closing the window killed it, standing work
+    /// would stop the moment the window was in the way — and it would stop
+    /// silently, which is the worst version of that. Cmd-Q still quits, and the
+    /// dock icon brings the window back.
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows visible: Bool) -> Bool {
+        if !visible { window.makeKeyAndOrderFront(nil) }
+        return true
+    }
+
     func applicationWillTerminate(_ note: Notification) { backend.stop() }
 }
 
