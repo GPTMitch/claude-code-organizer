@@ -153,8 +153,20 @@ test('pre-allowing the broker tool does not pre-allow what the broker gates', ()
   // send this email". Only the first is waived — nothing here grants a write.
   const { args } = buildAgentLaunch(agentFor(), { cliKey: 'claude', busUrl: 'http://x', tileId: 't1', taskId: 7 });
   const allowed = args[args.indexOf('--allowedTools') + 1];
-  assert.ok(!/Bash|Write|Edit|WebFetch/.test(allowed), 'only agency tools are waived');
-  assert.ok(allowed.split(',').every((t) => t.startsWith('mcp__milo-agency__')), 'nothing outside the agency server');
+  // The rule is about WRITES, not about namespaces. WebSearch and WebFetch are
+  // reads and are deliberately waived — without them an agent asked to look
+  // something up has no way to do it at all, which is how Scout ended up
+  // correctly reporting it could not answer, and being useless.
+  //
+  // Anything that can change something — the filesystem, a shell, the world —
+  // must never be here.
+  const WAIVED_NON_AGENCY = new Set(['WebSearch', 'WebFetch']);
+  assert.ok(!/\bBash\b|\bWrite\b|\bEdit\b|\bNotebookEdit\b|\bKillShell\b/.test(allowed),
+    'no tool that changes anything may be pre-allowed');
+  for (const t of allowed.split(',')) {
+    assert.ok(t.startsWith('mcp__milo-agency__') || WAIVED_NON_AGENCY.has(t),
+      `${t} is neither an agency tool nor an explicitly waived read`);
+  }
 });
 
 test('a CLI without --mcp-config is reported, not silently left unwired', () => {

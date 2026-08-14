@@ -67,7 +67,7 @@ function history(slug, limit = 200) {
  * have in a tile, so it can browse, read mail, and send — and the sending rule
  * applies identically, because it lives on the other side of the MCP boundary.
  */
-function say({ slug, message, busUrl, db }) {
+function say({ slug, message, busUrl, db, depth }) {
   const agent = registry.loadAgent(slug);
   if (!agent) return Promise.reject(new Error(`unknown agent: ${slug}`));
 
@@ -107,7 +107,11 @@ function say({ slug, message, busUrl, db }) {
   return new Promise((resolve, reject) => {
     execFile(CLAUDE, args, {
       cwd: launch.cwd,
-      env: { ...process.env, ...launch.env, PATH: process.env.PATH },
+      // The depth travels in the environment so the MCP server the child launches
+      // sees it too — the guard has to live where the TOOL runs, not only where
+      // the route runs, or an agent could delegate onward through its own tools.
+      env: { ...process.env, ...launch.env, PATH: process.env.PATH,
+        MILO_DELEGATION_DEPTH: String(Number(depth) || 0) },
       timeout: TURN_TIMEOUT_MS,
       maxBuffer: 32 * 1024 * 1024,
     }, (err, stdout, stderr) => {

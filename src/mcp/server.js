@@ -707,6 +707,33 @@ const TOOLS = [
     },
   },
   {
+    name: 'ask_agent',
+    description:
+      'Ask another agent something and wait for its answer. Use this to get work done by whoever it '
+      + 'belongs to rather than doing everything yourself — Scout researches and browses, and you can '
+      + 'ask it directly. Say what you actually need; the other agent cannot see your conversation. '
+      + 'It takes a while, because a real session runs on the other end. You may not chain this: if you '
+      + 'were asked something by another agent, answer it yourself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'The other agent\'s slug, e.g. "scout".' },
+        question: { type: 'string', description: 'What you need from them, in full.' },
+      },
+      required: ['agent', 'question'],
+    },
+    run: async (a) => {
+      const depth = Number(process.env.MILO_DELEGATION_DEPTH || 0);
+      if (depth >= 1) {
+        return text('status: you are already answering a delegated request, so you cannot delegate '
+          + 'onward — answer it yourself, or say exactly what is missing', true);
+      }
+      const r = await api('/agents/ask', { from: AGENT, to: a.agent, question: a.question, depth });
+      if (r.error) return text(`status: ${r.error}`, true);
+      return text(`${r.from} replied:\n\n${r.reply}`);
+    },
+  },
+  {
     name: 'whoami',
     description: 'Report who you are in the agency: your slug, role, workspace, email, capabilities and which credential handles you hold.',
     inputSchema: { type: 'object', properties: {} },

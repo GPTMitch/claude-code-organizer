@@ -513,6 +513,51 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
           return json(res, 500, { error: String(err.message || err) });
         }
       }
+      // --- delegation -------------------------------------------------------
+      //
+      // One agent asking another and waiting for the answer. This is what makes
+      // Milo an orchestrator rather than a third chat window: he can hold the
+      // conversation with Mitchell while the work happens somewhere else.
+      //
+      // The depth guard is the whole safety story. Without it Milo asks Scout,
+      // Scout asks Milo, and two model sessions bill each other in a circle with
+      // nobody watching — the failure costs money and looks like a hang. A
+      // delegated agent may not delegate again, and nobody may ask themselves.
+      if (POST && p === '/agents/ask') {
+        const from = String(body.from || '').toLowerCase();
+        const to = String(body.to || '').toLowerCase();
+        const target = registry.loadAgent(to);
+        if (!target) return json(res, 400, { error: `unknown agent: ${body.to}` });
+        if (from && from === to) return json(res, 400, { error: 'an agent cannot ask itself' });
+        if (Number(body.depth) >= 1) {
+          return json(res, 400, {
+            error: 'already working on a delegated request — answer it yourself or report what is missing',
+          });
+        }
+        if (!String(body.question || '').trim()) return json(res, 400, { error: 'question is required' });
+
+        const busUrl = `http://127.0.0.1:${PORT_HINT}`;
+        postEvent({ channel: 'dispatch', author: from || 'mitchell', kind: 'delegated',
+          body: { to, question: String(body.question).slice(0, 400) } });
+        try {
+          const r = await chat.say({
+            db, slug: to, busUrl,
+            message: `${from ? `${from} is asking you` : 'You are asked'}, on Mitchell's behalf:\n\n`
+              + `${body.question}\n\nAnswer directly and briefly. You are being asked because this is your `
+              + `job — do the work, do not hand it back. If you cannot answer, say exactly what is missing.`,
+            // Marks the reply as delegated so the receiving agent's own tools
+            // refuse a further hop; see MILO_DELEGATION_DEPTH in spawn.
+            depth: 1,
+          });
+          postEvent({ channel: 'dispatch', author: to, kind: 'delegated_reply',
+            body: { to: from || 'mitchell', text: String(r.reply || '').slice(0, 400) } });
+          broadcast({ t: 'channels_changed', channel: 'dispatch' });
+          return json(res, 200, { from: to, reply: r.reply, durationMs: r.durationMs });
+        } catch (err) {
+          return json(res, 500, { error: String(err.message || err) });
+        }
+      }
+
       if (GET && p.startsWith('/chat/')) {
         const slug = decodeURIComponent(p.slice('/chat/'.length));
         return json(res, 200, { history: chat.history(slug), threadId: chat.threadId(slug) });
@@ -709,24 +754,55 @@ function createAgencyRoutes({ sessions, setStatus, broadcast, notifyExternal, sp
         const mentioned = (String(body.text || '').match(/@([a-z0-9-]+)/gi) || [])
           .map((m) => m.slice(1).toLowerCase()).filter((m) => members.includes(m));
         const targets = mentioned.length ? mentioned : members;
-        for (const slug of targets) {
-          // Fire and forget: a channel should not block on the slowest member.
-          chat.say({
-            db,
-            slug,
-            message: `In channel #${channel}, Mitchell said: "${body.text}"\n\nReply briefly, as yourself, `
-              + `for the whole channel to read. Other members can see your answer.`,
-            busUrl: `http://127.0.0.1:${PORT_HINT}`,
-          }).then((r) => {
-            postEvent({ channel, author: slug, kind: 'message', body: { text: r.reply } });
+
+        // IN TURN, not all at once.
+        //
+        // They used to be fired in parallel, each handed only Mitchell's line, so
+        // three agents answered the same question three times and none of them
+        // could see the others. That is a room where everybody talks over each
+        // other — parallel, not coordinating, which is not what a channel is for.
+        //
+        // Now each one is given what has already been said this round, including
+        // by the other agents, so the second can build on the first, disagree
+        // with it, or say it has nothing to add. It costs wall-clock: the round
+        // takes as long as the members' replies added together. That is the
+        // honest price of them actually hearing each other.
+        //
+        // Still fire-and-forget from the caller's side — the HTTP response
+        // returns immediately and each reply is posted as it lands, so the
+        // channel fills in visibly rather than arriving in one silent block.
+        (async () => {
+          const said = [];
+          for (const slug of targets) {
+            const heard = said.length
+              ? `\n\nAlready said in the channel since:\n${said.map((x) => `${x.who}: ${x.text}`).join('\n\n')}`
+                + `\n\nDo not repeat what has been covered. Add what you know that they did not, `
+                + `say so plainly if you disagree, or say you have nothing to add.`
+              : '';
+            try {
+              const r = await chat.say({
+                db,
+                slug,
+                message: `In channel #${channel}, Mitchell said: "${body.text}"${heard}\n\n`
+                  + `Reply briefly, as yourself, for the whole channel to read.\n\n`
+                  // Without this the agent helpfully posts its own answer with
+                  // bus_post AND the reply is posted here, so the channel shows
+                  // the same thing twice under the same name — which reads as a
+                  // bug in the app rather than as the agent being thorough.
+                  + `Just write the reply. It is posted to #${channel} for you — do not call bus_post, `
+                  + `and do not address it to anyone; everyone in the channel sees it.`,
+                busUrl: `http://127.0.0.1:${PORT_HINT}`,
+              });
+              said.push({ who: slug, text: String(r.reply || '').slice(0, 1200) });
+              postEvent({ channel, author: slug, kind: 'message', body: { text: r.reply } });
+            } catch (err) {
+              postEvent({ channel, author: slug, kind: 'error', body: { text: `could not reply: ${err.message}` } });
+            }
             broadcast({ t: 'channels_changed', channel });
-          }).catch((err) => {
-            postEvent({ channel, author: slug, kind: 'error', body: { text: `could not reply: ${err.message}` } });
-            broadcast({ t: 'channels_changed', channel });
-          });
-        }
-        broadcast({ t: 'channels_changed', channel });
-        return json(res, 200, { asked: targets });
+          }
+        })();
+
+        return json(res, 200, { asked: targets, inTurn: true });
       }
 
       // --- personality ------------------------------------------------------

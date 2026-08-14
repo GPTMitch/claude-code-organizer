@@ -111,7 +111,9 @@
 
 <main>
   <header>
-    <h1 id="title">Milo</h1><span id="sub"></span>
+    <h1 id="title">Milo</h1>
+    <select id="model" class="ghost" title="Which model this agent runs on"
+      style="-webkit-app-region:no-drag;padding:3px 6px"></select>
     <div class="spacer"><button class="ghost" id="reset">New conversation</button></div>
   </header>
   <div id="stream"></div>
@@ -166,7 +168,12 @@ let mode = 'agent';          // 'agent' = one-to-one chat, 'channel' = the room
 let channel = null;
 
 async function loadAgents() {
-  const { agents: list = [] } = await get('/agents');
+  const { agents: raw = [] } = await get('/agents');
+  // Milo first, and selected by default. He is the one Mitchell talks to; the
+  // others work through him. Listing them alphabetically put Dispatcher at the
+  // top and made the front door the second thing on the page.
+  const list = [...raw].sort((a, b) =>
+    (a.slug === 'milo' ? -1 : b.slug === 'milo' ? 1 : a.slug.localeCompare(b.slug)));
   agents = list;
   $('#agents').innerHTML = list.map((a) => `
     <div class="agent" data-slug="${esc(a.slug)}" aria-selected="${a.slug === current}">
@@ -197,6 +204,7 @@ async function loadChannels() {
 
 async function openChannel(name) {
   mode = 'channel'; channel = name; current = null;
+  showModel(null);
   const { members = [], events = [] } = await get('/channels/' + encodeURIComponent(name));
   $('#title').textContent = '#' + name;
   $('#sub').textContent = members.length
@@ -236,7 +244,7 @@ async function select(slug) {
   $('#input').placeholder = 'Message your agent…';
   const a = agents.find((x) => x.slug === slug) || {};
   $('#title').textContent = a.name || slug;
-  $('#sub').textContent = a.model ? `· ${a.model}` : '';
+  showModel(a);
   for (const el of document.querySelectorAll('.agent')) el.setAttribute('aria-selected', el.dataset.slug === slug);
   const { history = [] } = await get('/chat/' + encodeURIComponent(slug));
   render(history);
@@ -458,6 +466,37 @@ const PANES = {
 
 for (const b of document.querySelectorAll('.navbtn')) {
   b.onclick = async () => { pane = b.dataset.pane; await drawPane(); };
+}
+
+// Swapping the model is a per-agent setting, changed in place. The next message
+// runs on the new one — the conversation is not restarted, because losing the
+// thread would make trying a different model cost more than it is worth.
+const MODELS = [
+  ['claude-opus-5', 'Opus 5 — the strongest, and the slowest'],
+  ['claude-sonnet-5', 'Sonnet 5 — quick, and good enough for most work'],
+  ['claude-haiku-4-5', 'Haiku 4.5 — fastest and cheapest'],
+  ['claude-fable-5', 'Fable 5 — for writing'],
+];
+function showModel(a) {
+  const sel = $('#model');
+  if (!a || !a.slug || mode === 'channel') { sel.hidden = true; return; }
+  sel.hidden = false;
+  const known = MODELS.some(([id]) => id === a.model);
+  sel.innerHTML = (known ? MODELS : [[a.model, a.model], ...MODELS])
+    .map(([id, label]) => `<option value="${esc(id)}"${id === a.model ? ' selected' : ''}>${esc(label)}</option>`).join('');
+  sel.onchange = async () => {
+    const model = sel.value;
+    sel.disabled = true;
+    // Send the whole agent back, minus credentials: the route treats an absent
+    // credentials field as "leave it alone", which is what stops a model change
+    // silently revoking a mailbox.
+    const r = await post('/agents', { ...a, credentials: undefined, model });
+    sel.disabled = false;
+    if (r && r.error) { alert(`Could not switch model: ${r.error}`); return; }
+    await loadAgents();
+    const fresh = agents.find((x) => x.slug === a.slug);
+    if (fresh) showModel(fresh);
+  };
 }
 
 let mapView = null;
